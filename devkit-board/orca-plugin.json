@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "main": "src/worker.ts",
+  "id": "devkit-board",
+  "publisher": "onedot",
+  "name": "devkit Board",
+  "version": "0.8.6",
+  "description": "devkit status, version, tools and models in the right sidebar.",
+  "engines": {
+    "orca": ">=1.4.247"
+  },
+  "pluginApi": 1,
+  "capabilities": [],
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "devkit",
+        "icon": "terminal",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "icon": "assets/mark.png"
+}
