@@ -5,7 +5,7 @@ import { readFile, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
-import type { BoardProject, BoardWork } from './protocol'
+import type { BoardModelChoice, BoardProject, BoardWork, ModelChoice } from './protocol'
 
 // A title that quotes an Orca id (`run_ce5aff5565de`) is machine text, not a name.
 const ID = /\b(run|task|ctx)_[0-9a-f]{6,}/
@@ -83,9 +83,9 @@ const LIVE = new Set([...NEEDS, 'working'])
 
 let orcaBin: string | undefined
 // Bare `orca` can be GNOME's screen reader: ask devkit which binary is Orca.
-export async function orca<T>(args: string[]): Promise<T> {
-  orcaBin ??= (await devkit(['orca-detect', '--print-bin'], 15_000)).trim()
-  const answer = JSON.parse((await run(orcaBin, [...args, '--json'], { timeout: 20_000, maxBuffer: 8 << 20 })).stdout)
+export async function orca<T>(args: string[], timeout = 20_000): Promise<T> {
+  orcaBin ??= (await devkit(['orca-detect', '--print-bin'], Math.min(timeout, 15_000))).trim()
+  const answer = JSON.parse((await run(orcaBin, [...args, '--json'], { timeout, maxBuffer: 8 << 20 })).stdout)
   return (answer.result ?? answer) as T
 }
 
@@ -209,4 +209,58 @@ export async function readProject(): Promise<BoardProject> {
     throw e
   })
   return { project: active.project || undefined, name: active.name || basename(path), stack, providers, design }
+}
+
+export const TIERS = ['explore', 'implement', 'architecture', 'review']
+export const RUNTIMES = ['claude', 'codex', 'pi']
+const providers: Record<string, string> = { claude: 'anthropic', codex: 'openai-codex' }
+const modelTarget = (root: string) => ['--worktree', 'path:' + root, '--environment', 'local']
+
+async function nativeChoices(runtime: string, root: string): Promise<ModelChoice[]> {
+  const inventory = await orca<{ models: { id: string; efforts?: { value: string }[]; defaultEffort?: string }[] }>(
+    ['agent', 'models', '--agent', runtime, ...modelTarget(root)]
+  )
+  return complete(inventory, 'agent models').models.flatMap(({ id, efforts, defaultEffort }) => {
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(id)) return []
+    const slash = runtime === 'pi' ? id.indexOf('/') : -1
+    const provider = slash < 0 ? providers[runtime] : id.slice(0, slash)
+    const model = id.slice(slash + 1)
+    if (!provider || !model) return []
+    const levels = (efforts ?? []).map(({ value }) => value).filter((value) => /^[a-z0-9][a-z0-9-]*$/.test(value))
+    return [{ runtime, provider, model, effort: defaultEffort && levels.includes(defaultEffort) ? defaultEffort : '', efforts: levels }]
+  })
+}
+
+export async function catalog(root: string) {
+  const inventory = await orca<{ agents: { id: string }[] }>(['agent', 'installed', ...modelTarget(root)])
+  const { agents } = complete(inventory, 'agent installed')
+  const results = await Promise.allSettled(RUNTIMES.filter((id) => agents.some((agent) => agent.id === id)).map((id) => nativeChoices(id, root)))
+  return {
+    choices: results.flatMap((result) => result.status === 'fulfilled' ? result.value : []),
+    error: results.some((result) => result.status === 'rejected') ? 'Einige Orca-Modelllisten sind nicht verfügbar.' : null
+  }
+}
+
+function sameModel(a: BoardModelChoice, b: BoardModelChoice): boolean {
+  return a.runtime === b.runtime && a.provider === b.provider && a.model === b.model
+}
+
+export async function modelArgs(choice: BoardModelChoice, root: string): Promise<string[]> {
+  const options = await nativeChoices(choice.runtime, root)
+  const offered = options.find((item) => sameModel(item, choice))
+  if (!offered || (choice.effort !== undefined && !offered.efforts.includes(choice.effort))) {
+    throw new Error('Das gespeicherte Modell oder sein Aufwand ist in Orca nicht verfügbar.')
+  }
+  const id = choice.runtime === 'pi' ? choice.provider + '/' + choice.model : choice.model
+  return ['--agent', choice.runtime, '--model', id, ...(choice.effort ? ['--effort', choice.effort] : [])]
+}
+
+export async function launchModel(args: string[], root: string, workspaceId: string, prompt: string): Promise<string> {
+  const reply = await orca<{ worktreeId: string; outcome?: { kind: string; handle: string }; prompt?: { outcome: string } }>(
+    ['agent', 'launch', ...args, ...modelTarget(root), '--surface', 'terminal', '--prompt', prompt]
+  )
+  if (reply.worktreeId !== workspaceId || reply.outcome?.kind !== 'terminal' || !reply.outcome.handle || reply.prompt?.outcome !== 'handed-to-terminal') {
+    throw new Error('Orca hat Terminal oder Auftragsübergabe nicht bestätigt. Bitte das Terminal prüfen.')
+  }
+  return reply.outcome.handle
 }

@@ -4,9 +4,9 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
-import type { BoardModelChoice, BoardStatus, ModelChoice, ModelOverride, ModelTier } from './protocol'
+import type { BoardModelChoice, BoardStatus, ModelTier } from './protocol'
 import activateSpecs from './specs-worker'
-import { activeWorkspace, isLocal, openTerminal, readProject, readWork } from './work'
+import { activeWorkspace, catalog, complete, isLocal, modelArgs, openTerminal, orca as orcaCli, readProject, readWork, RUNTIMES, TIERS } from './work'
 
 // A click may run only these items; the sign-in fixes are interactive and stay copy-only.
 const RUNNABLE = new Set(['missing_tools', 'update', 'disabled'])
@@ -23,8 +23,6 @@ const SETTINGS: Record<string, { key: string; fallback: string; choices: string[
   channel: { key: 'channel', fallback: 'stable', choices: ['stable', 'latest'] }
 }
 const HOSTS = ['settings', 'global', 'OD_ALLOWED_SSH_HOSTS']
-const TIERS = ['explore', 'implement', 'architecture', 'review']
-const RUNTIMES = ['claude', 'codex', 'pi']
 const object = (value: unknown): value is Config => value !== null && typeof value === 'object' && !Array.isArray(value)
 const get = (value: unknown, key: string): unknown => object(value) && Object.hasOwn(value, key) ? value[key] : undefined
 const at = (data: Config, path: string[]) => path.reduce<unknown>(get, data)
@@ -150,7 +148,7 @@ function autoPush(repo: string | undefined, data: Config, overlay: Config): stri
   return display(value, 'off') === 'on' ? 'on' : 'off'
 }
 
-function readOverlay(path = join(home(), OVERLAY)) {
+function readOverlay(path = join(home(), OVERLAY), validateModels = true) {
   const saved = readConfig(path)
   if (Object.values(section(saved, 'hosts')).some((value) => typeof value !== 'boolean')) {
     throw new Error(`${OVERLAY}: invalid hosts entry`)
@@ -164,7 +162,9 @@ function readOverlay(path = join(home(), OVERLAY)) {
       throw new Error(`${OVERLAY}: invalid ${key}`)
     }
   }
-  return { saved, boardChoices: savedModelChoices(section(saved, 'models')) }
+  const models = section(saved, 'models')
+  if (validateModels) for (const tier of TIERS) legacyChoice(models, tier)
+  return { saved, models }
 }
 
 async function readSettings(cwd?: string) {
@@ -229,7 +229,7 @@ type Raw = {
 }
 
 async function status(cwd?: string): Promise<Raw> {
-  return JSON.parse(await devkit(['status', '--json'], 30_000, cwd, { ...process.env, DEVKIT_BOARD_ROUTES: 'wait' })) as Raw
+  return JSON.parse(await devkit(['status', '--json'], 30_000, cwd)) as Raw
 }
 
 function project(raw: Raw) {
@@ -257,7 +257,32 @@ function project(raw: Raw) {
 
 const message = (error: unknown) => String((error as Error).message || error).slice(-300)
 const changed = 'Workspace gewechselt. Bitte das Board aktualisieren.'
-const localPath = (w: Awaited<ReturnType<typeof activeWorkspace>>) => w && isLocal(w) ? w.path : undefined
+type Workspace = Awaited<ReturnType<typeof activeWorkspace>>
+const localPath = (w: Workspace) => w && isLocal(w) ? w.path : undefined
+const OPENCODE_SETTING = 'opencode2-consent'
+const OPENCODE_ENDPOINT = 'opencode/deepseek-v4.1-flash-free'
+
+function consentKey(w: Workspace): string | undefined {
+  // Legacy path-derived IDs can be reused by an unrelated worktree.
+  if (w?.kind !== 'worktree' || !w.projectId || !localPath(w) || !w.id.startsWith('identity:wt2:local:')) return
+  return `opencode2-consent:${w.projectId}:${w.id}`
+}
+
+async function unavailableEndpoint(path: string): Promise<string | null> {
+  const inventory = await orcaCli<{ models?: { id: string }[] }>([
+    'agent', 'models', '--agent', 'opencode2', '--environment', 'local', '--worktree', `path:${path}`
+  ], 2_000).catch(() => null)
+  if (inventory) {
+    try {
+      const { models } = complete(inventory, 'Orcas Modellliste für OpenCode 2')
+      if (Array.isArray(models)) return models.some((model) => model?.id === OPENCODE_ENDPOINT)
+        ? null : 'Der Endpunkt fehlt in Orcas Modellliste.'
+    } catch (error) {
+      return message(error)
+    }
+  }
+  return 'Orcas Modellliste für OpenCode 2 ist nicht verfügbar.'
+}
 
 async function activeProject(workspaceId?: string | null): Promise<string> {
   const active = await activeWorkspace()
@@ -286,56 +311,57 @@ function boardModelChoice(choice: unknown): BoardModelChoice | undefined {
   if (!object(choice)) return
   const { runtime, provider, model, effort } = choice
   if (typeof runtime !== 'string' || !RUNTIMES.includes(runtime)) return
-  if (typeof provider !== 'string' || typeof model !== 'string' || (effort !== undefined && typeof effort !== 'string')) return
+  if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model || (effort !== undefined && (typeof effort !== 'string' || !effort))) return
   return effort === undefined ? { runtime, provider, model } : { runtime, provider, model, effort }
 }
 
-function offeredModel(tier: string, choice: BoardModelChoice, choices: ModelChoice[]): boolean {
-  const { runtime, provider, model, effort } = choice
-  return choices.some((item) => item.runtime === runtime && item.provider === provider && item.model === model
-    && (effort === undefined ? tier === 'implement' && runtime === 'pi' : item.efforts.includes(effort)))
+const modelKey = (tier: string) => 'model.' + tier
+
+async function storedChoice(api: OrcaWorkerApi, tier: string, legacy: () => BoardModelChoice | undefined) {
+  const value = await api.storage.get(modelKey(tier))
+  if (value === null) return legacy()
+  if (value === false) return undefined
+  const choice = boardModelChoice(value)
+  if (!choice) throw new Error('Ungültige gespeicherte Modellauswahl: ' + tier)
+  return choice
 }
 
-async function saveModel(tier: string, choice: ModelOverride['choice']): Promise<void> {
-  if (!TIERS.includes(tier)) throw new Error('Invalid model tier')
-  const selected = choice === null ? null : await validateModelChoice(tier, choice)
-  updateOverlay((overlay) => {
-    const models = section(overlay, 'models')
-    if (selected) models[tier] = selected
-    else delete models[tier]
-  })
+function legacyChoice(models: Config, tier: string) {
+  if (!Object.hasOwn(models, tier)) return
+  const choice = boardModelChoice(get(models, tier))
+  if (!choice) throw new Error(`${OVERLAY}: invalid model choice for ${tier}`)
+  return choice
 }
 
-async function validateModelChoice(tier: string, choice: unknown): Promise<BoardModelChoice> {
-  const selected = boardModelChoice(choice)
-  const row = (await status(localPath(await activeWorkspace()))).tiers?.find((item) => item.tier === tier)
-  if (!selected || !row || !offeredModel(tier, selected, row.choices)) {
-    throw new Error('This model selection is no longer available')
-  }
-  return selected
-}
-
-function savedModelChoices(models: Config): NonNullable<BoardStatus['boardChoices']> {
+async function boardModelChoices(api: OrcaWorkerApi): Promise<Pick<BoardStatus, 'boardChoices' | 'boardChoiceError' | 'boardChoiceErrors'>> {
+  let legacy: Config | undefined
+  let boardChoiceError: string | undefined
+  try { legacy = readOverlay(undefined, false).models } catch (error) { boardChoiceError = message(error) }
   const boardChoices: NonNullable<BoardStatus['boardChoices']> = {}
-  for (const tier of TIERS) {
-    if (!Object.hasOwn(models, tier)) continue
-    const choice = boardModelChoice(get(models, tier))
-    if (!choice) throw new Error(`${OVERLAY}: invalid model choice for ${tier}`)
-    boardChoices[tier] = choice
-  }
-  return boardChoices
-}
-
-function boardModelChoices(): Pick<BoardStatus, 'boardChoices' | 'boardChoiceError'> {
-  try {
-    return { boardChoices: readOverlay().boardChoices }
-  } catch (error) {
-    return { boardChoiceError: message(error) }
-  }
+  const boardChoiceErrors: Record<string, string> = {}
+  await Promise.all(TIERS.map(async (tier) => {
+    try {
+      const choice = await storedChoice(api, tier, () => {
+        if (!legacy) throw new Error(boardChoiceError)
+        return legacyChoice(legacy, tier)
+      })
+      if (choice) boardChoices[tier] = choice
+    } catch (error) {
+      boardChoiceErrors[tier] = message(error)
+    }
+  }))
+  return { boardChoices, boardChoiceErrors, ...(boardChoiceError ? { boardChoiceError } : {}) }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  activateSpecs(orca)
+  activateSpecs(orca, () => storedChoice(orca, 'implement', () => legacyChoice(readOverlay(undefined, false).models, 'implement')))
+  orca.hooks.on('agent.launch.before', (event, next) => {
+    if (event.agent !== 'claude' && event.agent !== 'claude-agent-teams') return
+    const setting = get(readOverlay(undefined, false).saved, 'code_mode') ?? display(get(readConfig(join(home(), USER_CONFIG)), 'code_mode'), '')
+    if (setting !== 'on' && setting !== 'off') return
+    const name = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'
+    return next({ ...event, env: { ...event.env, [name]: setting === 'off' || event.env[name] === '0' ? '0' : '1' } })
+  })
   // Orca repeats a status while an agent runs; the panel reads again only when a pane's state moves.
   const states = new Map<string, string>()
   orca.events.on('agent.status.changed', async (e) => {
@@ -350,7 +376,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const cwd = localPath(active)
       const view = project(await status(cwd))
       if (!cwd) for (const item of view.items) item.runnable = false
-      return { ...view, ...boardModelChoices(), workspaceId: active?.id ?? null }
+      return { ...view, ...await boardModelChoices(orca), workspaceId: active?.id ?? null }
     } catch (error) {
       return { ...project({}), error: message(error) }
     }
@@ -359,16 +385,36 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('board.settings', async () => {
     const active = await activeWorkspace().catch(() => undefined)
     const cwd = localPath(active)
-    try {
-      return { error: null, ...await readSettings(cwd), project: !!cwd, workspaceId: active?.id ?? null }
-    } catch (error) {
-      return { error: message(error), values: {}, configuredValues: {}, errors: {}, hosts: [], configuredHosts: [], project: !!cwd, workspaceId: active?.id ?? null }
-    }
+    const key = consentKey(active)
+    const [settings, saved, unavailable] = await Promise.all([
+      readSettings(cwd).then(
+        (settings) => ({ error: null, ...settings }),
+        (error: unknown) => ({ error: message(error), values: {} as Record<string, string>, configuredValues: {}, errors: {} as Record<string, string>, hosts: [], configuredHosts: [] })
+      ),
+      key ? orca.storage.get(key).then(
+        (value) => ({ value, error: null }),
+        (error: unknown) => ({ value: null, error: message(error) })
+      ) : null,
+      // shortcut: the Board polls inventory with settings; split the reads if catalog latency delays settings.
+      key && cwd ? unavailableEndpoint(cwd) : null
+    ])
+    const view = { ...settings, project: !!cwd, workspaceId: active?.id ?? null }
+    if (!saved) return view
+    if (saved.error) view.errors[OPENCODE_SETTING] = saved.error
+    else view.values[OPENCODE_SETTING] = saved.value === OPENCODE_ENDPOINT ? 'on' : 'off'
+    return { ...view, openCode: { endpoint: OPENCODE_ENDPOINT, stored: typeof saved.value === 'string' ? saved.value : null, unavailable } }
   })
 
-  orca.panels.handle('board.setting', async ({ name, value, workspaceId }) => {
+  orca.panels.handle('board.setting', async ({ name, value, workspaceId, endpoint }) => {
     try {
-      if (name === 'auto-push') await saveAutoPush(value, workspaceId)
+      if (name === OPENCODE_SETTING) {
+        if (endpoint !== OPENCODE_ENDPOINT || !ONOFF.includes(value)) throw new Error('Endpunkt oder Einstellung geändert. Bitte das Board aktualisieren.')
+        const active = await activeWorkspace()
+        const key = consentKey(active)
+        if (!key || active?.id !== workspaceId || (await orca.host.call('workspace.readContext'))?.workspaceId !== workspaceId) throw new Error(changed)
+        if (value === 'on') await orca.storage.set(key, endpoint)
+        else await orca.storage.delete(key)
+      } else if (name === 'auto-push') await saveAutoPush(value, workspaceId)
       else saveSetting(name, value)
       return { ok: true, message: '', value }
     } catch (error) {
@@ -384,9 +430,31 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('board.model', async ({ tier, choice }) => {
+  orca.panels.handle('board.models', async ({ workspaceId }) => {
     try {
-      await saveModel(tier, choice)
+      const root = await activeProject(workspaceId)
+      const models = await catalog(root)
+      if (await activeProject(workspaceId) !== root) throw new Error(changed)
+      return models
+    } catch (error) {
+      return { choices: [], error: message(error) }
+    }
+  })
+
+  orca.panels.handle('board.model', async ({ tier, choice, workspaceId }) => {
+    try {
+      if (!TIERS.includes(tier)) throw new Error('Invalid model tier')
+      if (choice === null) {
+        // A reset must not reveal a preference carried over from the overlay.
+        await orca.storage.set(modelKey(tier), false)
+      } else {
+        const selected = boardModelChoice(choice)
+        if (!selected) throw new Error('Invalid model choice')
+        const root = await activeProject(workspaceId)
+        await modelArgs(selected, root)
+        if (await activeProject(workspaceId) !== root) throw new Error(changed)
+        await orca.storage.set(modelKey(tier), selected)
+      }
       return { ok: true, message: 'Gespeichert.' }
     } catch (error) {
       return { ok: false, message: message(error) }

@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
+import type { BoardModelChoice } from './protocol'
 import type { SpecGate, SpecRow, SpecsAction, WakeRetry } from './specs-protocol'
-import { activeWorkspace, complete, isLocal, orca, projectScope, runSettings, target, useHost, workspaces, type Settings } from './work'
+import { activeWorkspace, complete, isLocal, launchModel, modelArgs, orca, projectScope, runSettings, target, useHost, workspaces, type Settings } from './work'
 
 type RawSpec = { id: string; title: string; status: string; depends_on?: string[]; summary?: string; file?: string }
 type RawTask = { id: string; task_title?: string; spec?: string; status: string; deps?: string; result?: string | null; created_at?: string; dispatch_id?: string | null }
@@ -291,7 +292,7 @@ async function answer(settings: Settings, workspaceId: string, gate: string, opt
   }
 }
 
-export default function activateSpecs(orcaApi: OrcaWorkerApi): void {
+export default function activateSpecs(orcaApi: OrcaWorkerApi, implementationChoice: () => Promise<BoardModelChoice | undefined>): void {
   useHost(orcaApi.host)
   // shortcut: pending wake controls live for this worker session; persist receipts only if restart recovery is needed.
   const pending = new Map<string, PendingWake>()
@@ -335,12 +336,19 @@ export default function activateSpecs(orcaApi: OrcaWorkerApi): void {
     return active
   }
 
-  async function launchCodex(project: string, workspaceId: string, id: string, config: Settings) {
-    const root = await workspaceRoot(workspaceId)
+  async function assertReady(config: Settings, workspaceId: string, root: string, id: string) {
     const view = await read(config, workspaceId, root)
-    if (view.error || view.run) return fail(view.error ?? 'Koordinator gefunden. Bitte das Board aktualisieren.', '')
+    if (view.error || view.run) throw new Error(view.error ?? 'Koordinator gefunden. Bitte das Board aktualisieren.')
     const matches = view.rows.filter((r) => r.id === id)
-    if (!/^\d+$/.test(id) || matches.length !== 1 || matches[0].group !== 'ready') return fail('Spec ist nicht startklar.', '')
+    if (!/^\d+$/.test(id) || matches.length !== 1 || matches[0].group !== 'ready') throw new Error('Spec ist nicht startklar.')
+  }
+
+  async function launchSpec(project: string, workspaceId: string, id: string, config: Settings) {
+    const root = await workspaceRoot(workspaceId)
+    await assertReady(config, workspaceId, root, id)
+    const choice = await implementationChoice()
+    const args = choice ? await modelArgs(choice, root) : null
+    if (args) await assertReady(await settings(), workspaceId, root, id)
     if (await workspaceRoot(workspaceId) !== root) throw new Error(changed)
     const page = complete(await orcaApi.host.call('terminal.list', { workspaceId }), 'terminal.list')
     const key = prefix + randomUUID()
@@ -348,17 +356,17 @@ export default function activateSpecs(orcaApi: OrcaWorkerApi): void {
     await orcaApi.storage.set(key, reservation)
     launches.set(key, reservation)
     if (await workspaceRoot(workspaceId) !== root) throw new Error(changed)
-    const { terminalId } = await orcaApi.host.call('agent.launch', {
-      workspaceId, agent: 'codex', prompt: 'Use $dk-spec-work to implement Spec ' + id + ' in this workspace. Verify the spec and its dependencies before editing.'
-    })
+    const prompt = 'Use $dk-spec-work to implement Spec ' + id + ' in this workspace. Verify the spec and its dependencies before editing.'
+    const terminalId = args ? await launchModel(args, root, workspaceId, prompt)
+      : (await orcaApi.host.call('agent.launch', { workspaceId, agent: 'codex', prompt })).terminalId
     const entry = { project, id, workspaceId, terminal: terminalId }
     launches.set(key, entry)
     try {
       await orcaApi.storage.set(key, entry)
     } catch {
-      return fail('Codex läuft. Start konnte nicht gespeichert werden. Vor erneutem Start das Terminal prüfen.', '')
+      return fail('Agent läuft. Start konnte nicht gespeichert werden. Vor erneutem Start das Terminal prüfen.', '')
     }
-    return { ok: true, message: 'Codex für Spec ' + id + ' gestartet.', command: null }
+    return { ok: true, message: 'Agent für Spec ' + id + ' gestartet.', command: null }
   }
   orcaApi.panels.handle('specs.read', async () => {
     try {
@@ -370,8 +378,8 @@ export default function activateSpecs(orcaApi: OrcaWorkerApi): void {
       for (const row of view.rows) {
         const launch = launched.get(row.id)
         if (!launch || row.group !== 'ready') continue
-        if (launch.terminal) Object.assign(row, state('running', 'accent', 'Codex geöffnet'), { terminal: launch.terminal })
-        else Object.assign(row, state('blocked', 'warning', 'Codex-Start unklar · Terminal prüfen'))
+        if (launch.terminal) Object.assign(row, state('running', 'accent', 'Terminal geöffnet'), { terminal: launch.terminal })
+        else Object.assign(row, state('blocked', 'warning', 'Start unklar · Terminal prüfen'))
       }
       const wakeRetries = inScope(pending, view, active.id).map(({ id, taskId }) => ({ id, taskId }))
       const hiddenDone = Math.max(0, view.doneCount - DONE_SHOWN)
@@ -406,8 +414,8 @@ export default function activateSpecs(orcaApi: OrcaWorkerApi): void {
     if (starting.has(key)) return fail('Diese Spec wird bereits gestartet.', '')
     starting.add(key)
     try {
-      if ((await liveLaunches(project)).has(id)) return fail('Codex ist für diese Spec bereits geöffnet.', '')
-      if (via === 'codex') return await launchCodex(project, workspaceId, id, await settings())
+      if ((await liveLaunches(project)).has(id)) return fail('Für diese Spec ist bereits ein Terminal geöffnet.', '')
+      if (via === 'codex') return await launchSpec(project, workspaceId, id, await settings())
       if (!run) return fail('Bitte den Start im Board erneut bestätigen.', '')
       return await start(await settings(), workspaceId, id, run, pending)
     } catch (e) {

@@ -155,7 +155,7 @@ function StartSpec({ id, working }: { id: string; working: boolean }) {
   return (
     <Stack gap="xs">
       {run && read(asking) === key ? <Text size="sm">{'Koordinator · ' + run}</Text> : null}
-      <Confirm id={key} label={run ? 'Start' : 'Mit Codex starten'} disabled={working}
+      <Confirm id={key} label={run ? 'Start' : 'Direkt starten'} disabled={working}
         onPress={() => void act(key, () => plugin.request('specs.start', { workspaceId, id, ...(run ? { run } : { via: 'codex' as const }) }))} />
     </Stack>
   )
@@ -178,7 +178,7 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
           {row.gates.map((gate) => <Decision key={gate.id} gate={gate} working={working} />)}
           <Row gap="xs" wrap align="center">
             {workspaceId && row.file ? <Button size="xs" icon="file" variant="outline" onPress={() => openSpec(workspaceId, row.id)}>In Orca öffnen</Button> : null}
-            {workspaceId && row.terminal ? <Button size="xs" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zu Codex</Button> : null}
+            {workspaceId && row.terminal ? <Button size="xs" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
             {row.task?.pr ? <Button size="xs" variant="outline" onPress={() => browse(row.task?.pr ?? '')}>Pull Request öffnen</Button> : null}
           </Row>
           {row.group === 'ready' ? <StartSpec id={row.id} working={working} /> : null}

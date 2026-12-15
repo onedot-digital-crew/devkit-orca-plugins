@@ -6,11 +6,12 @@ import {
 } from 'orca'
 import { ListGroup, resetGroups, Section } from './section'
 import { Decisions, Specs, confirmingStart, matchingSpecs, noWorkspace, setupSpecs, load as loadSpecs, resetSpecs } from './specs'
-import type { BoardProject, BoardSettings, BoardStatus, BoardWork, BoardModelChoice, ModelChoice, ModelOverride, ModelTier, WorkAgent } from './protocol'
+import type { BoardProject, BoardSettings, BoardStatus, BoardWork, BoardModelChoice, ModelCatalog, ModelChoice, ModelOverride, ModelTier, WorkAgent } from './protocol'
 
 // Each atom keeps its last good answer; a failed reload shows a Callout above it.
 const status = atom<BoardStatus | null>(null)
 const statusError = atom<string | null>(null)
+const catalog = atom<ModelCatalog | null>(null)
 const work = atom<BoardWork | null>(null)
 const workError = atom<string | null>(null)
 const projectInfo = atom<BoardProject | null>(null)
@@ -46,7 +47,7 @@ const text = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 // Each section loads alone. Reads can overlap: an answer older than the one shown (an error counts)
 // is dropped, so a slow read never wins late and a newer one never discards an earlier answer.
-const seq = { status: [0, 0], work: [0, 0], project: [0, 0], settings: [0, 0] }
+const seq = { status: [0, 0], work: [0, 0], project: [0, 0], settings: [0, 0], catalog: [0, 0] }
 const latest = (kind: keyof typeof seq) => {
   const n = ++seq[kind][0]
   return <A extends unknown[]>(apply: (...args: A) => void) => (...args: A) => {
@@ -58,6 +59,16 @@ const loadStatus = () => {
   return plugin.request('board.status').then(
     fresh((s: BoardStatus) => (s.error ? set(statusError, s.error) : (set(status, s), set(statusError, null)))),
     fresh((e: unknown) => set(statusError, text(e)))
+  )
+}
+function openModels(workspaceId?: string | null) {
+  set(catalog, null)
+  set(page, 'models')
+  if (!workspaceId) return
+  const fresh = latest('catalog')
+  void plugin.request('board.models', { workspaceId }).then(
+    fresh((result: ModelCatalog) => set(catalog, result)),
+    fresh((e: unknown) => set(catalog, { choices: [], error: text(e) }))
   )
 }
 const loadWork = () => {
@@ -116,12 +127,12 @@ async function update(id: string, action: () => Promise<{ ok: boolean; message: 
 }
 
 /** Writes one setting; a refusal keeps the old value and shows the CLI's error line under its row. */
-async function change(name: string, value: string): Promise<void> {
+async function change(name: string, value: string, binding?: { workspaceId: string | null; endpoint: string }): Promise<void> {
   if (read(busy)) return
   const origin = generation
   set(busy, name)
   set(saving, { name, value })
-  const answer = await plugin.request('board.setting', { name, value, ...(name === 'auto-push' ? { workspaceId: read(settings)?.workspaceId ?? null } : {}) }).catch((e) => ({ ok: false, message: text(e), value: '' }))
+  const answer = await plugin.request('board.setting', { name, value, ...(binding ?? (name === 'auto-push' ? { workspaceId: read(settings)?.workspaceId ?? null } : {})) }).catch((e) => ({ ok: false, message: text(e), value: '' }))
   if (origin !== generation) {
     set(saving, null)
     set(busy, null)
@@ -132,7 +143,8 @@ async function change(name: string, value: string): Promise<void> {
   // A good write clears the row's error, a read error included; a refusal is remembered until the next write.
   if (answer.ok && s) {
     refreshAfterWrite()
-    set(settings, { ...s, values: { ...s.values, [name]: answer.value }, errors: { ...s.errors, [name]: '' } })
+    const openCode = binding && s.openCode ? { ...s.openCode, stored: answer.value === 'on' ? binding.endpoint : null } : s.openCode
+    set(settings, { ...s, openCode, values: { ...s.values, [name]: answer.value }, errors: { ...s.errors, [name]: '' } })
   }
   set(rowErrors, answer.ok ? Object.fromEntries(Object.entries(read(rowErrors)).filter(([k]) => k !== name)) : { ...read(rowErrors), [name]: answer.message })
   set(saving, null)
@@ -159,7 +171,10 @@ async function changeHost(action: 'add' | 'remove', host: string): Promise<void>
 }
 
 const fix = (id: string) => update(id, () => plugin.request('board.fix', { id, workspaceId: read(status)?.workspaceId ?? null }))
-const save = (input: ModelOverride) => update(input.tier, () => plugin.request('board.model', input))
+const save = (input: ModelOverride) => {
+  const workspaceId = read(status)?.workspaceId
+  return update(input.tier, () => plugin.request('board.model', { ...input, ...(workspaceId ? { workspaceId } : {}) }))
+}
 const open = async (terminal: string) => {
   const request = ++opening
   const origin = generation
@@ -191,6 +206,7 @@ export function setup(ctx: PanelContext): void {
     // Old workspace responses must not repaint controls while the new reads are pending.
     for (const pair of Object.values(seq)) pair[1] = pair[0]
     set(settings, null)
+    set(catalog, null)
     set(projectInfo, null)
     set(status, null)
     set(statusError, null)
@@ -475,36 +491,58 @@ function modelLabel(choices: ModelChoice[]) {
   return (c: BoardModelChoice) => `${c.runtime} · ${c.model}` + (choices.filter((o) => o.runtime === c.runtime && o.model === c.model).length > 1 ? ` (${c.provider})` : '')
 }
 
-function picked(tier: string, choices: ModelChoice[], previous: BoardModelChoice | null, value: string): BoardModelChoice | undefined {
-  const c = choices[Number(value)]
-  if (!c) return
-  const model = { runtime: c.runtime, provider: c.provider, model: c.model }
-  // A Pi implementation model pick does not set effort.
-  if (tier === 'implement' && c.runtime === 'pi') return model
-  const effort = previous?.effort && c.efforts.includes(previous.effort) ? previous.effort : c.effort
-  return { ...model, effort }
+function modelOptions(choices: ModelChoice[], effective?: ModelChoice | null, overridden?: boolean, saved?: BoardModelChoice) {
+  const label = modelLabel(choices)
+  const live = (overridden ? 'CLI-Auswahl' : 'Auto') + (effective ? ' · ' + label(effective) : '')
+  const baseline = { value: 'auto', label: saved ? 'Zurück zu Auto' : live, disabled: !saved }
+  const current = saved ? [{ value: 'current', label: `${saved.runtime} · ${saved.model} (${saved.provider})`, disabled: true }] : []
+  return [baseline, ...current, ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]
 }
 
-function ModelPick({ tier, row, saved, disabled }: { tier: string; row?: ModelTier; saved?: BoardModelChoice; disabled: boolean }) {
-  const { effective = null, choices = [], source } = row ?? {}
-  const label = modelLabel(choices)
-  const live = (source === 'override' ? 'CLI-Auswahl · ' : 'Auto · ') + (effective ? label(effective) : 'kein nutzbares Modell')
-  const baseline = { value: 'auto', label: saved ? 'Board-Auswahl löschen' : live, disabled: !saved }
-  const current = saved ? [{ value: 'current', label: `Nur im Board · ${saved.runtime} · ${saved.model} (${saved.provider})`, disabled: true }] : []
+function EffortPick({ tier, saved, choice, disabled }: { tier: string; saved: BoardModelChoice; choice?: ModelChoice; disabled: boolean }) {
+  const efforts = choice?.efforts ?? []
+  const unsupportedEffort = efforts.includes(saved.effort ?? '') ? undefined : saved.effort
+  const stale = !choice || unsupportedEffort
+  const options = efforts.map((e) => ({ value: e, label: e, disabled: false }))
+  if (unsupportedEffort) options.unshift({ value: unsupportedEffort, label: unsupportedEffort, disabled: true })
   return (
-    <Select label={'Modell für ' + title(tier)} labelHidden value={saved ? 'current' : 'auto'} disabled={disabled}
-      options={[baseline, ...current, ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]}
-      onChange={(v) => {
-        if (v === 'auto' && saved) void save({ tier, choice: null })
-        const choice = picked(tier, choices, saved ?? effective, v)
-        if (choice) void save({ tier, choice })
-      }} />
+    <Stack gap="xs">
+      {options.length ? (
+        <Select label={'Aufwand für ' + title(tier)} value={saved.effort ?? ':default'} disabled={disabled || !choice}
+          options={[{ value: ':default', label: 'Orca-Standard' }, ...options]}
+          onChange={(effort) => {
+            const { runtime, provider, model } = saved
+            void save({ tier, choice: { runtime, provider, model, ...(effort === ':default' ? {} : { effort }) } })
+          }} />
+      ) : null}
+      {stale && read(catalog) ? <Text size="xs" tone="warning">Gespeicherte Wahl derzeit nicht verfügbar.</Text> : null}
+    </Stack>
   )
+}
+
+function ModelPick({ tier, row, saved, choices, disabled }: { tier: string; row?: ModelTier; saved?: BoardModelChoice; choices: ModelChoice[]; disabled: boolean }) {
+  const offered = saved && choices.find((c) => c.runtime === saved.runtime && c.provider === saved.provider && c.model === saved.model)
+  return (
+    <Stack gap="xs">
+      <Select label={'Modell für ' + title(tier)} labelHidden value={saved ? 'current' : 'auto'} disabled={disabled}
+        options={modelOptions(choices, row?.effective, row?.source === 'override', saved)}
+        onChange={(v) => {
+          if (v === 'auto' && saved) return void save({ tier, choice: null })
+          const c = choices[Number(v)]
+          if (c) void save({ tier, choice: { runtime: c.runtime, provider: c.provider, model: c.model, ...(c.effort ? { effort: c.effort } : {}) } })
+        }} />
+      {saved ? <EffortPick tier={tier} saved={saved} choice={offered} disabled={disabled} /> : null}
+    </Stack>
+  )
+}
+
+function modelChoices(workspaceId: BoardStatus['workspaceId'], row?: ModelTier) {
+  return read(catalog)?.choices ?? (workspaceId === undefined ? row?.choices ?? [] : [])
 }
 
 const accountNote: Record<string, string> = { system: ' · Pi-Login nicht verglichen', mismatch: ' · Pi-Login weicht ab, devkit sync ausführen', unverified: ' · Pi-Login ungeprüft', pi_login_unverified: ' · Pi-Login ungeprüft' }
 
-function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row: ModelTier | undefined; working: string | null }) {
+function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row?: ModelTier; working: string | null }) {
   const effective = row?.effective ?? null
   const saved = s.boardChoices?.[tier]
   const warn = health(s, effective)
@@ -517,9 +555,9 @@ function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row
         {working === tier ? <Spinner label={title(tier) + ' wird gespeichert'} labelHidden /> : null}
       </Item>
       <Box paddingX="sm" paddingY="xs">
-        {effective || row?.choices.length || saved
-          ? <ModelPick tier={tier} row={row} saved={saved} disabled={working !== null || !!s.boardChoiceError} />
-          : <Text size="xs" muted>Kein angemeldetes Modell für diese Aufgabe.</Text>}
+        {s.boardChoiceErrors?.[tier] ? <Text size="xs" tone="danger">{s.boardChoiceErrors[tier]}</Text>
+          : <ModelPick tier={tier} row={row} saved={saved} choices={modelChoices(s.workspaceId, row)}
+            disabled={working !== null} />}
       </Box>
     </Stack>
   )
@@ -534,9 +572,12 @@ function ModelsPage({ s, working }: { s: BoardStatus; working: string | null }) 
         <Heading level={3}>Modelle pro Aufgabe</Heading>
       </Box>
       {s.boardChoiceError ? <Text size="xs" tone="danger">{s.boardChoiceError}</Text> : null}
+      <Text size="xs" muted>Implement gilt beim Direktstart. Die übrigen Aufgaben speichern nur eine Präferenz. Der Koordinator wählt unabhängig.</Text>
+      {s.workspaceId === null ? <Text size="xs" muted>Für die Modellliste einen lokalen Workspace öffnen.</Text> : null}
+      {s.workspaceId && !read(catalog) ? <Spinner label="Orca-Modelle werden geladen" /> : null}
+      {read(catalog)?.error ? <Callout tone="warning">{read(catalog)?.error}</Callout> : null}
       <Section title="Aufgaben">
-        {s.tiers === null ? <Item icon="warning" title="Dieses devkit kennt keine Modelle pro Aufgabe." tone="warning" note="Aktualisiere devkit, um sie hier zu wählen." /> : null}
-        {TASKS.filter((tier) => s.tiers !== null || s.boardChoices?.[tier]).map((tier) => (
+        {TASKS.map((tier) => (
           <ModelRow key={tier} s={s} tier={tier} row={s.tiers?.find((r) => r.tier === tier)} working={working} />
         ))}
       </Section>
@@ -577,19 +618,38 @@ function settingsControls(working: string | null) {
       {feedback(name)}
     </Box>
   )
-  return { cfg, errors, values, dropdown, toggle }
+  const openCodeConsent = () => <OpenCodeConsent cfg={cfg} value={values['opencode2-consent']} working={working} feedback={feedback('opencode2-consent')} />
+  return { cfg, errors, values, dropdown, toggle, openCodeConsent }
+}
+
+function OpenCodeConsent({ cfg, value, working, feedback }: { cfg: BoardSettings | null; value?: string; working: string | null; feedback: OrcaNode }) {
+  const openCode = cfg?.openCode
+  if (!openCode) return null
+  const name = 'opencode2-consent'
+  const label = 'OpenCode 2 für diesen Workspace vormerken'
+  const binding = { workspaceId: cfg?.workspaceId ?? null, endpoint: openCode.endpoint }
+  const stale = openCode.stored && openCode.stored !== openCode.endpoint
+  return (
+    <Box padding="sm" gap="sm">
+      {value === undefined ? <Text size="sm">{label}</Text> : <Switch label={label} checked={value === 'on'} disabled={working !== null} onChange={(on) => void change(name, on ? 'on' : 'off', binding)} />}
+      <Text size="xs" muted>{`Modell: ${openCode.endpoint}. ${openCode.unavailable ?? 'In Orcas Modellliste verfügbar.'} Startet keine Worker.`}</Text>
+      {stale ? <Text size="xs" muted>{`Bisher gespeichert: ${openCode.stored}. Erneute Zustimmung nötig.`}</Text> : null}
+      {stale ? <Button size="xs" variant="outline" disabled={working !== null} onPress={() => void change(name, 'off', binding)}>Vormerkung löschen</Button> : null}
+      {feedback}
+    </Box>
+  )
 }
 
 function modelSummary(s: BoardStatus) {
   const cli = s.tiers?.filter((row) => row.source === 'override').length
   const saved = Object.values(s.boardChoices ?? {}).filter(Boolean).length
-  return [cli && cli + ' in CLI', saved && saved + ' nur im Board'].filter(Boolean).join(' · ')
-    || (s.tiers === null ? undefined : 'Auto')
+  const unreadable = s.boardChoiceError || Object.keys(s.boardChoiceErrors ?? {}).length
+  return [cli && cli + ' in CLI', saved && saved + ' nur im Board', unreadable && 'Nicht vollständig lesbar'].filter(Boolean).join(' · ') || 'Auto'
 }
 
 /** Settings rows use the Board overlay and read each saved value back. */
 function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
-  const { cfg, errors, values, dropdown, toggle } = settingsControls(working)
+  const { cfg, errors, values, dropdown, toggle, openCodeConsent } = settingsControls(working)
   const ready = cfg && !cfg.error
   const state = !s.enabled ? 'devkit ist aus' : s.stagedVersion ? 'Update bereit' : s.items.some((i) => i.id === 'update') ? 'Update fällig' : 'Aktuell'
   const update = s.items.find((i) => i.id === 'update' && i.runnable)
@@ -598,23 +658,25 @@ function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
       {!cfg ? <Skeleton lines={3} label="Einstellungen werden geladen" /> : null}
       {cfg?.error ? <Callout tone="warning" title="Einstellungen nicht lesbar"><Text size="sm">{cfg.error}</Text></Callout> : null}
       {cfg?.overlayError ? <Callout tone="warning" title="Board-Einstellungen nicht lesbar"><Text size="sm">{cfg.overlayError}</Text></Callout> : null}
-      {ready ? <Text size="xs" muted>Gespeicherte Einstellungen gelten nur im Board.</Text> : null}
       <Section title="Agenten und Modelle">
-        {ready ? [dropdown('codex', 'Codex', AUTO3), dropdown('pi', 'Pi', AUTO3)] : null}
-        <Item icon="bot" title="Modelle pro Aufgabe" help={modelSummary(s)} go onPress={() => set(page, 'models')} />
+        <Item icon="bot" title="Modelle pro Aufgabe" help={modelSummary(s)} go onPress={() => openModels(s.workspaceId)} />
+        {ready ? toggle('code-mode', 'Claude Code Mode (neue Orca-Terminals)') : null}
+        {openCodeConsent()}
       </Section>
       {ready ? (
-        <Section title="Arbeitsweise">
+        <Section title="Legacy-Einstellungen">
+          <Text size="xs" muted>Gespeicherte Einstellungen gelten nur im Board.</Text>
+          {dropdown('codex', 'Codex', AUTO3)}
+          {dropdown('pi', 'Pi', AUTO3)}
           {toggle('auto-commit', 'Auto-Commit')}
           {dropdown('review-fixes', 'Review-Fixes', [{ value: 'ask', label: 'Fragen' }, { value: 'auto', label: 'Automatisch' }])}
           {cfg.project ? toggle('auto-push', 'Auto-Push für dieses Projekt') : null}
           {toggle('e2e-setup', 'E2E-Setup')}
-          {toggle('code-mode', 'Code Mode')}
+          {dropdown('channel', 'Quelle und Kanal', [...new Set(['stable', 'latest', values.channel].filter(Boolean))].map((c) => ({ value: c, label: c })))}
         </Section>
       ) : null}
       <Section title="Updates">
         <Item icon="package" title="Version" help={state} value={short(s.version)} />
-        {ready ? dropdown('channel', 'Quelle und Kanal', [...new Set(['stable', 'latest', values.channel].filter(Boolean))].map((c) => ({ value: c, label: c }))) : null}
         {update ? (
           <Item icon="download" title="Update">
             <Button size="xs" variant="outline" disabled={working !== null} onPress={() => fix('update')}>{ACTIONS.update(s)}</Button>
