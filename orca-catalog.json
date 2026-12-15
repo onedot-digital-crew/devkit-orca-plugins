@@ -5,28 +5,54 @@
   "plugins": [
     {
       "id": "onedot-digital-crew.devkit-board",
-      "source": {
-        "kind": "git",
-        "url": "https://github.com/onedot-digital-crew/devkit-orca-plugins.git",
-        "ref": "main",
-        "path": "devkit-board"
-      },
       "releases": [
         {
-          "version": "0.8.6",
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "agent:read",
+            "workspace:write",
+            "agent:launch"
+          ],
+          "commit": "3861c53fea4b397d86ef94bc8f0a1c4fa19444ae",
+          "contentHash": "06c30c1b4b22feaa89a53682c5211ae6cb58b55f057803638bc50530cea0c79c",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "devkit"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            }
+          ],
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.260",
+          "name": "devkit Board",
+          "version": "0.14.7"
+        },
+        {
           "commit": "5f2d05fca94448467a7b5b0709998dc16f0120cf",
           "contentHash": "002668e8393acffda0ba9541642c7a50f9f3a257220234889c5e9ed3b9e0484b",
-          "execution": "trusted-worker",
-          "minimumOrca": "1.4.247",
-          "name": "devkit Board",
           "contributes": [
             {
               "kind": "panels",
               "name": "devkit"
             }
-          ]
+          ],
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.247",
+          "name": "devkit Board",
+          "version": "0.8.6"
         }
-      ]
+      ],
+      "source": {
+        "kind": "git",
+        "path": "devkit-board",
+        "ref": "main",
+        "url": "https://github.com/onedot-digital-crew/devkit-orca-plugins.git"
+      }
     }
   ]
 }
