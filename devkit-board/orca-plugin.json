@@ -5,7 +5,7 @@
   "id": "devkit-board",
   "publisher": "onedot",
   "name": "devkit Board",
-  "version": "0.14.10",
+  "version": "0.14.12",
   "description": "devkit status, version, tools, models and specs in the right sidebar.",
   "engines": {
     "orca": ">=1.4.300"
@@ -54,7 +54,7 @@
       {
         "key": "specsEnvironment",
         "title": "Orca server",
-        "description": "Saved Orca server that holds the Run, such as spark-onedot. Empty: this computer.",
+        "description": "Saved Orca server that holds the Run, such as host-a. Empty: this computer.",
         "type": "string",
         "default": ""
       }
