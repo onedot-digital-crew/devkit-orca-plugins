@@ -15,6 +15,36 @@
             "workspace:write",
             "agent:launch"
           ],
+          "commit": "c1991ff0ad7e388ddae5b18b65011e317e7d09a0",
+          "contentHash": "3f9f671166fbcfa5f45173435375eaf531dc0c5749f8b4f9ad9aed177fdd762d",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "devkit"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.launch.before"
+            }
+          ],
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.300",
+          "name": "devkit Board",
+          "version": "0.14.9"
+        },
+        {
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "agent:read",
+            "workspace:write",
+            "agent:launch"
+          ],
           "commit": "3861c53fea4b397d86ef94bc8f0a1c4fa19444ae",
           "contentHash": "06c30c1b4b22feaa89a53682c5211ae6cb58b55f057803638bc50530cea0c79c",
           "contributes": [
