@@ -1,6 +1,7 @@
 // The panel <-> worker contract: src/panel.tsx and src/worker.ts both read it.
 /** `devkit status --json`, trimmed to what the Board shows. */
 export type BoardStatus = {
+  workspaceId?: string | null
   /** Why the status is missing; the other fields are then empty. */
   error: string | null
   enabled: boolean
@@ -15,28 +16,35 @@ export type BoardStatus = {
   models: { runtime: string; provider: string; model: string; loggedIn: boolean | null; limited: boolean }[]
   /** One row per task; null when the installed devkit predates per-task rows (Spec 1117). */
   tiers: ModelTier[] | null
+  boardChoices?: Partial<Record<string, BoardModelChoice>>
+  boardChoiceError?: string
 }
 
 export type ModelChoice = { runtime: string; provider: string; model: string; effort: string; efforts: string[] }
-export type ModelTier = { tier: string; source: 'auto' | 'override'; effective: ModelChoice | null; choices: ModelChoice[] }
-export type ModelOverride = { tier: string; choice: Pick<ModelChoice, 'runtime' | 'provider' | 'model' | 'effort'> | null }
+/** Orca-selected account a Pi route uses; status is the Pi-login comparison (orca, match, mismatch, pi_login_unverified, system, unverified). */
+export type RouteAccount = { id: string | null; email: string | null; status: string }
+export type ModelTier = { tier: string; source: 'auto' | 'override'; effective: ModelChoice | null; account?: RouteAccount | null; choices: ModelChoice[] }
+export type BoardModelChoice = Pick<ModelChoice, 'runtime' | 'provider' | 'model'> & { effort?: string }
+export type ModelOverride = { tier: string; choice: BoardModelChoice | null }
 
-/** A live agent; `title` is empty when it would only repeat its workspace's label. */
-export type WorkAgent = { title: string; state: string; terminal: string | null }
-/** Live agents per workspace (groups that need the owner first), open PRs and the newest coordinator Run. */
+/** A live agent with its task title or agent type. */
+export type WorkAgent = { key?: string; title: string; state: string; terminal: string | null }
+/** Live agents per workspace (groups that need the owner first), open PRs and the active project’s coordinator Run. */
 export type BoardWork = {
   /** Null when Orca could not list its workspaces; `error` then says why. */
-  groups: { label: string; agents: WorkAgent[] }[] | null
+  groups: { workspaceId?: string; label: string; agents: WorkAgent[] }[] | null
   error: string | null
-  /** Null when the active workspace, and with it the repository, is unknown. */
+  prError?: string
+  /** Null when the repository is unknown or GitHub could not be read. */
   prs: { number: number; title: string; url: string; draft: boolean }[] | null
   coordinator: { title: string; open: number; done: number } | null
-  /** Why part of the work could not be read, such as the terminals a click opens. */
-  note: string | null
 }
 
 /** The active workspace; empty strings and lists when Orca names none. */
-export type BoardProject = { name: string; stack: string; providers: string[]; design: string }
+export type BoardProject = { project?: string; name: string; stack: string; providers: string[]; design: string }
+
+/** Persisted Board settings, SSH hosts and active project context (auto-push is per repository). */
+export type BoardSettings = { workspaceId?: string | null; error: string | null; overlayError?: string; values: Record<string, string>; configuredValues: Record<string, string>; /** The error per setting that could not be read (`hosts` for the SSH list). */ errors: Record<string, string>; hosts: string[]; configuredHosts: string[] | null; project: boolean }
 
 declare module 'orca' {
   interface PluginRequests {
@@ -44,8 +52,12 @@ declare module 'orca' {
     /** Runs the fix of one status item; only the ids a click may run are accepted. */
     'board.work': { output: BoardWork }
     'board.project': { output: BoardProject }
-    'board.fix': { input: { id: string }; output: { ok: boolean; message: string } }
+    'board.fix': { input: { id: string; workspaceId?: string | null }; output: { ok: boolean; message: string } }
     'board.model': { input: ModelOverride; output: { ok: boolean; message: string } }
+    'board.settings': { output: BoardSettings }
+    /** Persists one setting and returns its display value or the write error. */
+    'board.setting': { input: { name: string; value: string; workspaceId?: string | null }; output: { ok: boolean; message: string; value: string } }
+    'board.host': { input: { action: 'add' | 'remove'; host: string }; output: { ok: boolean; message: string; hosts: string[]; configuredHosts: string[] | null } }
     /** Shows the terminal of an agent the current work lists. */
     'board.open': { input: { terminal: string }; output: { ok: boolean; message: string } }
   }

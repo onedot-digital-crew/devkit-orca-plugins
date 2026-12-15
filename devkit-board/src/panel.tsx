@@ -1,10 +1,12 @@
-// The devkit Board: status, version, tools and models. Orca draws it with its own font and
+// The devkit Board: status, current work, project and settings, as Orca's own section cards. Orca draws it with its own font and
 // theme tokens; there is no CSS of ours. Patterns: orca-community-plugins (MIT), commit 4bbd05a6be.
 import {
-  atom, Badge, Button, Callout, Collapsible, EmptyState, Heading, host, IconButton, Image, KeyValue, List, ListItem,
-  plugin, read, RelativeTime, Row, Select, set, Skeleton, Spinner, Stack, Text, type PanelContext, type Tone
+  atom, Badge, Box, Button, Callout, Card, Heading, Progress, Row, host, IconButton, Image, Input, List, ListItem, on, plugin, read, Select, set,
+  Skeleton, Spinner, Stack, Switch, Tab, Tabs, Text, type IconName, type OrcaNode, type PanelContext, type Press, type Tone
 } from 'orca'
-import type { BoardProject, BoardStatus, BoardWork, ModelChoice, ModelOverride, ModelTier, WorkAgent } from './protocol'
+import { ListGroup, resetGroups, Section } from './section'
+import { Decisions, Specs, confirmingStart, matchingSpecs, noWorkspace, setupSpecs, load as loadSpecs, resetSpecs } from './specs'
+import type { BoardProject, BoardSettings, BoardStatus, BoardWork, BoardModelChoice, ModelChoice, ModelOverride, ModelTier, WorkAgent } from './protocol'
 
 // Each atom keeps its last good answer; a failed reload shows a Callout above it.
 const status = atom<BoardStatus | null>(null)
@@ -13,14 +15,38 @@ const work = atom<BoardWork | null>(null)
 const workError = atom<string | null>(null)
 const projectInfo = atom<BoardProject | null>(null)
 const projectError = atom<string | null>(null)
+const tab = atom('board')
+// based_on: 0xnicholasy/orca-agent-board@26921d5cbf05d8a5262ed48ae74fc99282efe7f8
+const query = atom('')
+const category = atom('all')
+const grouping = atom('flat')
+const filtersOpen = atom(false)
+const current = atom<string | null>(null)
+let focusedTerminals = new Set<string>()
+let opening = 0
+
+function resetFilters() {
+  set(query, '')
+  set(category, 'all')
+  set(grouping, 'flat')
+  set(filtersOpen, false)
+}
+const settings = atom<BoardSettings | null>(null)
+/** The CLI's error line under each settings row that refused a write, by setting name. */
+const rowErrors = atom<Record<string, string>>({})
+let generation = 0
+let workspace: string | null | undefined
+const saving = atom<{ name: string; value: string } | null>(null)
 const busy = atom<string | null>(null)
 const note = atom<string | null>(null)
+/** The open page: the Board itself, or a sub-page a settings row leads to. */
+const page = atom<'board' | 'models' | 'hosts'>('board')
 
 const text = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 // Each section loads alone. Reads can overlap: an answer older than the one shown (an error counts)
 // is dropped, so a slow read never wins late and a newer one never discards an earlier answer.
-const seq = { status: [0, 0], work: [0, 0], project: [0, 0] }
+const seq = { status: [0, 0], work: [0, 0], project: [0, 0], settings: [0, 0] }
 const latest = (kind: keyof typeof seq) => {
   const n = ++seq[kind][0]
   return <A extends unknown[]>(apply: (...args: A) => void) => (...args: A) => {
@@ -34,16 +60,34 @@ const loadStatus = () => {
     fresh((e: unknown) => set(statusError, text(e)))
   )
 }
-const loadRest = () => {
+const loadWork = () => {
   const fresh = latest('work')
+  return plugin.request('board.work').then(
+    // A failed workspace read keeps the last agents and PRs beside the fresh Run; a read that
+    // names no active workspace has no repository, so it shows no PRs.
+    fresh((w: BoardWork) => (set(work, { ...w, groups: w.groups ?? read(work)?.groups ?? null, prs: w.prs ?? (w.groups === null ? read(work)?.prs ?? null : null) }), set(workError, w.error))),
+    fresh((e: unknown) => set(workError, text(e)))
+  )
+}
+const loadSettings = () => {
+  const fresh = latest('settings')
+  return plugin.request('board.settings').then(
+    fresh((v: BoardSettings) => set(settings, v)),
+    fresh((e: unknown) => set(settings, { error: text(e), values: {}, configuredValues: {}, errors: {}, hosts: [], configuredHosts: [], project: false }))
+  )
+}
+// A pending read predates the write. Replace it so unrelated changes still arrive.
+function refreshAfterWrite() {
+  if (seq.settings[1] === seq.settings[0]) return
+  seq.settings[1] = seq.settings[0]
+  void loadSettings()
+}
+
+const loadRest = () => {
   const freshProject = latest('project')
   return Promise.allSettled([
-    plugin.request('board.work').then(
-      // A failed workspace read keeps the last agents and PRs beside the fresh Run; a read that
-      // names no active workspace has no repository, so it shows no PRs.
-      fresh((w: BoardWork) => (set(work, { ...w, groups: w.groups ?? read(work)?.groups ?? null, prs: w.prs ?? (w.groups === null ? read(work)?.prs ?? null : null) }), set(workError, w.error))),
-      fresh((e: unknown) => set(workError, text(e)))
-    ),
+    loadWork(),
+    loadSettings(),
     plugin.request('board.project').then(freshProject((p: BoardProject) => (set(projectInfo, p), set(projectError, null))), freshProject((e: unknown) => set(projectError, text(e))))
   ])
 }
@@ -54,306 +98,590 @@ async function load(): Promise<void> {
 }
 
 async function update(id: string, action: () => Promise<{ ok: boolean; message: string }>): Promise<void> {
+  const origin = generation
   set(busy, id)
   set(note, null)
   try {
     const answer = await action()
+    if (origin !== generation) return
     set(note, answer.ok ? null : answer.message)
     // Only the status shows the fix; the slow orca/gh readers refresh behind the click.
     void loadRest()
     await loadStatus()
   } catch (e) {
-    set(note, text(e))
+    if (origin === generation) set(note, text(e))
   } finally {
     set(busy, null)
   }
 }
 
-const fix = (id: string) => update(id, () => plugin.request('board.fix', { id }))
+/** Writes one setting; a refusal keeps the old value and shows the CLI's error line under its row. */
+async function change(name: string, value: string): Promise<void> {
+  if (read(busy)) return
+  const origin = generation
+  set(busy, name)
+  set(saving, { name, value })
+  const answer = await plugin.request('board.setting', { name, value, ...(name === 'auto-push' ? { workspaceId: read(settings)?.workspaceId ?? null } : {}) }).catch((e) => ({ ok: false, message: text(e), value: '' }))
+  if (origin !== generation) {
+    set(saving, null)
+    set(busy, null)
+    void loadSettings()
+    return
+  }
+  const s = read(settings)
+  // A good write clears the row's error, a read error included; a refusal is remembered until the next write.
+  if (answer.ok && s) {
+    refreshAfterWrite()
+    set(settings, { ...s, values: { ...s.values, [name]: answer.value }, errors: { ...s.errors, [name]: '' } })
+  }
+  set(rowErrors, answer.ok ? Object.fromEntries(Object.entries(read(rowErrors)).filter(([k]) => k !== name)) : { ...read(rowErrors), [name]: answer.message })
+  set(saving, null)
+  set(busy, null)
+}
+
+async function changeHost(action: 'add' | 'remove', host: string): Promise<void> {
+  const origin = generation
+  set(busy, 'hosts')
+  const answer = await plugin.request('board.host', { action, host }).catch((e) => ({ ok: false, message: text(e), hosts: [] as string[], configuredHosts: [] as string[] }))
+  if (origin !== generation) {
+    set(busy, null)
+    void loadSettings()
+    return
+  }
+  const s = read(settings)
+  if (answer.ok && s) {
+    refreshAfterWrite()
+    set(settings, { ...s, hosts: answer.hosts, configuredHosts: answer.configuredHosts, errors: { ...s.errors, hosts: '' } })
+  }
+  const { hosts: _cleared, ...kept } = read(rowErrors)
+  set(rowErrors, answer.ok ? kept : { ...kept, hosts: answer.message })
+  set(busy, null)
+}
+
+const fix = (id: string) => update(id, () => plugin.request('board.fix', { id, workspaceId: read(status)?.workspaceId ?? null }))
 const save = (input: ModelOverride) => update(input.tier, () => plugin.request('board.model', input))
 const open = async (terminal: string) => {
+  const request = ++opening
+  const origin = generation
   const answer = await plugin.request('board.open', { terminal }).catch((e) => ({ ok: false, message: text(e) }))
-  set(note, answer.ok ? null : answer.message)
+  if (request !== opening) return
+  // terminal.focus can switch workspace before its reply. Orca reports workspace membership, not continuous pane focus.
+  if (answer.ok && (origin === generation || focusedTerminals.has(terminal))) set(current, terminal)
+  if (origin === generation) set(note, answer.ok ? null : answer.message)
 }
 
 // A cancelled consent prompt is the person's choice; only a failed open is reported.
-const browse = (url: string) =>
-  host.call('shell.openExternal', { url }).then(
-    (answer) => set(note, answer.opened || answer.reason === 'cancelled' ? null : 'Could not open the pull request: ' + (answer.reason ?? 'unknown')),
-    (e) => set(note, 'Could not open the pull request: ' + text(e))
-  )
-
-export function setup(ctx: PanelContext): void {
-  void load()
-  // shortcut: polls while visible; upgrade to an event when devkit status can notify.
-  const timer = setInterval(() => ctx.visible && read(ctx.visible) && void load(), 60_000)
-  ctx.subscriptions.push({ dispose: () => clearInterval(timer) })
+const browse = async (url: string) => {
+  const origin = generation
+  const answer = await host.call('shell.openExternal', { url }).catch((e) => ({ opened: false, reason: text(e) }))
+  if (origin === generation) set(note, answer.opened || answer.reason === 'cancelled' ? null : 'Der Pull Request ließ sich nicht öffnen: ' + (answer.reason ?? 'unbekannt'))
 }
 
+export function setup(ctx: PanelContext): void {
+  workspace = undefined
+  ctx.subscriptions.push(on('workspace.changed', ({ context }) => {
+    const next = context?.workspaceId ?? context?.displayName ?? null
+    const changed = workspace !== next
+    workspace = next
+    focusedTerminals = new Set(context?.terminals.map((t) => t.id))
+    if (!focusedTerminals.has(read(current) ?? '')) set(current, null)
+    if (!changed) return
+    resetFilters()
+    generation++
+    // Old workspace responses must not repaint controls while the new reads are pending.
+    for (const pair of Object.values(seq)) pair[1] = pair[0]
+    set(settings, null)
+    set(projectInfo, null)
+    set(status, null)
+    set(statusError, null)
+    set(work, null)
+    set(workError, null)
+    set(projectError, null)
+    set(note, null)
+    set(rowErrors, {})
+    set(saving, null)
+    set(page, 'board')
+    resetGroups()
+    resetSpecs()
+    void load()
+  }))
+  setupSpecs(ctx)
+  void load()
+  // Agent changes arrive as events; the slow poll covers what has none (devkit status, PRs, the Run).
+  const timer = setInterval(() => ctx.visible && read(ctx.visible) && void load(), 5 * 60_000)
+  ctx.subscriptions.push(plugin.on('board.agents', () => void loadWork()), { dispose: () => clearInterval(timer) })
+}
 const TASKS = ['explore', 'implement', 'architecture', 'review']
 const title = (word: string) => word[0].toUpperCase() + word.slice(1)
 /** The release part of a version: `0.80.1-dev.1796….a922` reads `0.80.1-dev`. */
 const short = (version: string) => /^\d+\.\d+\.\d+(-[a-z]+)?/.exec(version)?.[0] ?? version
 // The order a click fixes things in; the first one present is the panel's one primary action.
 const ACTIONS: Record<string, (s: BoardStatus) => string> = {
-  disabled: () => 'Turn on',
-  update: (s) => (s.stagedVersion ? 'Update now' : 'Check and update'),
-  missing_tools: () => 'Install'
+  disabled: () => 'Einschalten',
+  update: (s) => (s.stagedVersion ? 'Jetzt aktualisieren' : 'Prüfen und aktualisieren'),
+  missing_tools: () => 'Installieren'
 }
 
-function Needs({ s, working }: { s: BoardStatus; working: string | null }) {
-  const primary = Object.keys(ACTIONS).find((id) => s.items.some((i) => i.id === id && i.runnable))
-  return (
-    <Callout tone="warning" title={s.items.length + ' need you'}>
-      <Stack gap="xs">
-        {s.items.map((i) => (
-          <Row key={i.id} justify="between" align="center" gap="sm">
-            <Stack gap="none">
-              <Text size="sm" weight="medium">{i.title}</Text>
-              {i.runnable ? null : <Text size="xs" muted>Run in a terminal: {i.command.join(' ')}</Text>}
-            </Stack>
-            {i.runnable && ACTIONS[i.id] ? (
-              <Row gap="xs" align="center">
-                {working === i.id ? <Spinner label={'Running ' + i.title} labelHidden /> : null}
-                <Button size="xs" tone={i.id === primary ? 'accent' : 'neutral'} variant={i.id === primary ? 'solid' : 'outline'}
-                  disabled={working !== null} onPress={() => fix(i.id)}>{ACTIONS[i.id](s)}</Button>
-              </Row>
-            ) : null}
-          </Row>
-        ))}
-      </Stack>
-    </Callout>
-  )
+const STATUS_TITLE: Record<string, string> = {
+  disabled: 'devkit ist deaktiviert', missing_tools: 'Fehlende Tools', update: 'Updates'
 }
 
-function Version({ s }: { s: BoardStatus }) {
-  const state = !s.enabled ? 'devkit is off' : s.stagedVersion ? 'Update ready' : s.items.some((i) => i.id === 'update') ? 'Update check due' : 'Up to date'
+type ItemProps = { icon: IconName; title: string; help?: string; value?: string; tone?: Tone; note?: string; onPress?: Press; go?: boolean; children?: OrcaNode }
+
+/** "vor 16 Min.", "vor 3 h", "vor 2 Tagen": one style for every age. */
+function ago(at: number): string {
+  const min = Math.max(0, Math.floor((Date.now() - at) / 60_000))
+  if (min < 1) return 'gerade eben'
+  if (min < 60) return 'vor ' + min + ' Min.'
+  const h = Math.floor(min / 60)
+  return h < 24 ? 'vor ' + h + ' h' : 'vor ' + Math.floor(h / 24) + (h < 48 ? ' Tag' : ' Tagen')
+}
+
+/** Icon, label and optional helper on the left; muted value, control and chevron on the right. */
+function Item({ icon, title, help, value, tone, note, onPress, go, children }: ItemProps) {
   return (
-    <Row justify="between" align="center" gap="xs">
-      <Text size="sm" muted>
-        {state} · {short(s.version)} · checked {s.checkedAt === null ? 'never' : <RelativeTime at={s.checkedAt} format="short" />}
-      </Text>
-      <IconButton icon="info" size="xs" variant="ghost" label="Build details"
-        tooltip={`devkit ${s.version}${s.stagedVersion ? ' · staged ' + s.stagedVersion : ''} · channel ${s.channel}`} />
-    </Row>
+    <Stack gap="none">
+      <Box direction="row" align="center" gap="xs" paddingX="xs">
+        <Box grow minWidth={0}>
+          <List label={title}><ListItem icon={icon} title={title} description={help} onPress={onPress} /></List>
+        </Box>
+        {value ? <Text size="sm" muted={!tone} tone={tone} truncate={value.length > 20}>{value}</Text> : null}
+        {children}
+        {go ? <IconButton icon="next" label={title} size="xs" variant="ghost" onPress={onPress} /> : null}
+      </Box>
+      {note ? <Box paddingX="md"><Text size="xs" muted={!tone} tone={tone}>{note}</Text></Box> : null}
+    </Stack>
   )
 }
 
 /** devkit measures sign-in per runtime and provider and quota per model; another route's reading says nothing. */
 function health(s: BoardStatus, c: ModelChoice | null | undefined): { tone: Tone; label: string } | null {
   const m = c && s.models.find((item) => item.runtime === c.runtime && item.provider === c.provider)
-  if (m?.loggedIn === false) return { tone: 'danger', label: 'signed out' }
-  return m?.limited && m.model === c?.model ? { tone: 'warning', label: 'limited' } : null
+  if (m?.loggedIn === false) return { tone: 'danger', label: 'abgemeldet' }
+  return m?.limited && m.model === c?.model ? { tone: 'warning', label: 'Limit erreicht' } : null
 }
 
-type TaskRow = { s: BoardStatus; tier: string; row: ModelTier | undefined; working: string | null }
-
-function ModelHead({ s, tier, row, working }: TaskRow) {
-  const warn = health(s, row?.effective)
+/** Status is one summary row; every problem is a row of its own, with a fix when one may run. */
+function StatusSection({ s, failed, working }: { s: BoardStatus | null; failed: string | null; working: string | null }) {
+  if (!s) return failed ? <Callout tone="danger" title="devkit status fehlgeschlagen"><Text size="sm">{failed}</Text></Callout> : <Skeleton lines={3} label="devkit status wird gelesen" />
+  const primary = Object.keys(ACTIONS).find((id) => s.items.some((i) => i.id === id && i.runnable))
+  const missing = s.tools.filter((t) => !t.installed).map((t) => t.name).join(', ')
+  const itemIds = new Set(s.items.map((i) => i.id))
+  const readings = s.models.flatMap((m) => [
+    ...(m.loggedIn === false && !itemIds.has(m.runtime) ? [{ m, text: 'abgemeldet', tone: 'danger' as Tone }] : []),
+    ...(m.limited ? [{ m, text: 'Limit erreicht', tone: 'warning' as Tone }] : [])
+  ])
+  const problems = s.items.length + readings.length
+  const summary = !s.enabled ? 'devkit ist aus' : problems ? problems + (problems === 1 ? ' Punkt braucht dich' : ' Punkte brauchen dich') : failed ? 'Stand veraltet' : 'devkit ist bereit'
   return (
-    <Row justify="between" align="center" gap="xs" wrap>
-      <Row gap="xs" align="center">
-        <Text size="sm" weight="medium" truncate>{title(tier)}</Text>
-        {row?.effective ? <Text size="xs" muted truncate>{row.effective.provider + ' · ' + row.effective.effort}</Text> : null}
-        {working === tier ? <Spinner label={'Saving ' + tier} labelHidden /> : null}
-      </Row>
-      <Row gap="xs" align="center">
-        {warn ? <Badge tone={warn.tone}>{warn.label}</Badge> : null}
-        <Badge>{row?.source === 'override' ? 'Override' : 'Auto'}</Badge>
-      </Row>
-    </Row>
+    <Stack gap="xs">
+      {failed ? (
+        <Callout tone="warning" title="devkit status fehlgeschlagen">
+          <Text size="sm">{failed}</Text>
+          <Text size="xs" muted>Darunter der letzte Stand.</Text>
+        </Callout>
+      ) : null}
+      <Section title="Systemstatus">
+        <Item icon={problems || !s.enabled || failed ? 'warning' : 'check'} title={summary} help={s.checkedAt === null ? 'Noch keine Prüfung' : 'Geprüft ' + ago(s.checkedAt)} />
+        {s.items.map((i) => (
+          <Item key={i.id} icon="warning" title={STATUS_TITLE[i.id] ?? i.title} tone="warning"
+            help={i.runnable && i.id === 'missing_tools' && missing ? 'Fehlt: ' + missing : undefined}
+            note={i.runnable ? undefined : 'Im Terminal ausführen: ' + i.command.join(' ')}>
+            {i.runnable && ACTIONS[i.id] ? (
+              <Box direction="row" align="center" gap="xs">
+                {working === i.id ? <Spinner label={(STATUS_TITLE[i.id] ?? i.title) + ' läuft'} labelHidden /> : null}
+                <Button size="xs" tone={i.id === primary ? 'accent' : 'neutral'} variant={i.id === primary ? 'solid' : 'outline'}
+                  disabled={working !== null} onPress={() => fix(i.id)}>{ACTIONS[i.id](s)}</Button>
+              </Box>
+            ) : null}
+          </Item>
+        ))}
+        {readings.map(({ m, text, tone }) => <Item key={m.runtime + text} icon="warning" title={m.runtime + ' · ' + m.model} value={text} tone={tone} />)}
+      </Section>
+    </Stack>
+  )
+}
+
+const STATE_TONE: Record<string, Tone> = { blocked: 'danger', waiting: 'warning', working: 'accent', done: 'success', completed: 'success' }
+/** Orca's agent states as short words, so a value fits its row whole. */
+const STATE: Record<string, string> = { working: 'läuft', waiting: 'wartet', blocked: 'blockiert', done: 'fertig', completed: 'fertig' }
+
+function AgentRow({ agent, label }: { agent: WorkAgent; label: string }) {
+  const { terminal, title, state } = agent
+  return (
+    <ListItem icon="agent" current={!!terminal && read(current) === terminal} onPress={terminal ? () => void open(terminal) : undefined}>
+      <Stack gap="none">
+        <Text size="sm" weight="medium" truncate>{title || label || 'Agent'}</Text>
+        <Row gap="sm" align="center">
+          <Box shrink={false}><Text size="xs" tone={STATE_TONE[state] ?? 'neutral'}>{'● ' + (STATE[state] ?? state)}</Text></Box>
+          {title && label && label !== title ? <Box grow minWidth={0}><Text size="xs" muted truncate>{label}</Text></Box> : null}
+        </Row>
+      </Stack>
+    </ListItem>
+  )
+}
+
+const categories = [
+  { value: 'all', label: 'Alles' }, { value: 'specs', label: 'Specs' },
+  { value: 'agents', label: 'Agenten' }, { value: 'prs', label: 'Pull Requests' }
+]
+const modes = [
+  { value: 'flat', label: 'Eine Liste' }, { value: 'status', label: 'Status' }, { value: 'workspace', label: 'Workspace' }
+]
+
+function Filters() {
+  const active = read(category) !== 'all' || read(grouping) !== 'flat'
+  return (
+    <Stack gap="sm">
+      <Box direction="row" gap="xs" align="center">
+        <Box grow minWidth={0}>
+          <Input label="Board durchsuchen" labelHidden type="search" placeholder="Board durchsuchen" value={read(query)}
+            onChange={(value) => set(query, value)} />
+        </Box>
+        <IconButton icon="filter" label="Filter und Gruppierung" variant="ghost" tone={active ? 'accent' : 'neutral'}
+          onPress={() => set(filtersOpen, !read(filtersOpen))} />
+        {active || read(query) ? <IconButton icon="close" label="Filter zurücksetzen" variant="ghost" onPress={resetFilters} /> : null}
+      </Box>
+      {read(filtersOpen) ? (
+        <Stack gap="sm">
+          <Select label="Anzeigen" value={read(category)} options={categories} onChange={(value) => set(category, value)} />
+          {['agents', 'all'].includes(read(category)) ? (
+            <Select label="Agenten gruppieren" value={read(grouping)} options={modes} onChange={(value) => set(grouping, value)} />
+          ) : null}
+        </Stack>
+      ) : null}
+    </Stack>
+  )
+}
+
+function matchingWork(data: BoardWork | null, term: string, kind: string) {
+  if (!data || (!term && kind === 'all')) return data
+  const groups = kind === 'prs' ? [] : (data.groups ?? []).map((g) => ({
+    ...g, agents: g.agents.filter((a) => [g.label, a.title, STATE[a.state]].join(' ').toLowerCase().includes(term))
+  })).filter((g) => g.agents.length)
+  const prs = kind === 'agents' ? [] : (data.prs ?? []).filter((pr) =>
+    ['#' + pr.number, pr.title, pr.draft ? 'Entwurf' : 'Offen'].join(' ').toLowerCase().includes(term))
+  return { ...data, groups, prs, prError: kind === 'agents' ? undefined : data.prError }
+}
+
+function BoardResults() {
+  if (noWorkspace()) return <Specs rows={[]} searching={false} />
+  const term = read(query).trim().toLowerCase()
+  const kind = read(category)
+  const filtered = !!term || kind !== 'all'
+  const rows = kind === 'all' || kind === 'specs' ? matchingSpecs(term) : []
+  const w = kind === 'specs' ? null : matchingWork(read(work), term, kind)
+  const empty = filtered && !rows.length && !w?.groups?.length && !w?.prs?.length
+  return (
+    <Stack gap="md">
+      <Filters />
+      {empty ? <Text size="sm" muted>Keine Treffer im Board.</Text> : null}
+      <Specs rows={rows.filter((r) => r.group !== 'needs')} searching={!!term} />
+      {kind !== 'specs' ? <Work w={w} filtered={filtered} /> : null}
+    </Stack>
+  )
+}
+
+function Work({ w, filtered }: { w: BoardWork | null; filtered: boolean }) {
+  const failed = read(workError)
+  const run = filtered || confirmingStart() ? null : w?.coordinator
+  return (
+    <Stack gap="lg">
+      {failed ? <Callout tone={w ? 'warning' : 'danger'}>Orca konnte nicht gelesen werden: {failed}</Callout> : null}
+      {!w && !failed ? <Skeleton lines={3} label="Aktuelle Arbeit wird gelesen" /> : null}
+      {run ? (
+        <Card>
+          <Text size="sm" weight="medium">{run.title}</Text>
+          {run.open + run.done > 0 ? <Progress label={run.open + ' offen · ' + run.done + ' erledigt'} value={Math.round(100 * run.done / (run.open + run.done))} /> : <Text size="xs" muted>Noch keine Aufgaben</Text>}
+        </Card>
+      ) : null}
+      {w ? <Activity data={w} failed={!!failed || filtered} /> : null}
+    </Stack>
+  )
+}
+
+type AgentGroup = NonNullable<BoardWork['groups']>[number]
+
+function groupHeading(mode: string, group: AgentGroup, agent: WorkAgent) {
+  if (mode === 'workspace') return { key: group.workspaceId ?? group.label, heading: group.label }
+  if (mode === 'status') return { key: agent.state, heading: title(STATE[agent.state] ?? agent.state) }
+  return { key: 'agents', heading: 'Aktuelle Arbeit' }
+}
+
+function AgentGroups({ groups }: { groups: AgentGroup[] }) {
+  const mode = read(grouping)
+  const prefix = read(query).trim() ? 'search:' : ''
+  const buckets = new Map<string, { title: string; rows: { agent: WorkAgent; label: string }[] }>()
+  for (const group of groups) {
+    for (const agent of group.agents) {
+      const { key, heading } = groupHeading(mode, group, agent)
+      const bucket = buckets.get(key) ?? { title: heading, rows: [] }
+      bucket.rows.push({ agent, label: mode === 'workspace' ? '' : group.label })
+      buckets.set(key, bucket)
+    }
+  }
+  return (
+    <Stack gap="xs">
+      {Array.from(buckets, ([key, { title, rows }]) => (
+        <ListGroup key={key} id={prefix + mode + ':' + key} title={title} count={rows.length} renderRows={(limit) =>
+          rows.slice(0, limit).map(({ agent, label }, index) =>
+            <AgentRow key={agent.key ?? index} agent={agent} label={label} />)
+        } />
+      ))}
+    </Stack>
+  )
+}
+
+function Activity({ data, failed }: { data: BoardWork; failed: boolean }) {
+  const groups = data.groups ?? []
+  const prs = data.prs ?? []
+  const idle = !failed && !prs.length && !data.coordinator && !data.prError
+  return (
+    <Stack gap="sm">
+      {groups.length ? <AgentGroups groups={groups} /> : idle ? <List label="Aktuelle Arbeit"><ListItem icon="agent" title="Nichts läuft" /></List> : null}
+      {data.prError ? <Callout tone="warning">{data.prError}</Callout> : null}
+      {prs.length ? (
+        <ListGroup id={read(query).trim() ? 'search:prs' : 'prs'} title="Pull Requests" count={prs.length} renderRows={(limit) =>
+          prs.slice(0, limit).map((pr) => (
+            <ListItem key={pr.number} icon="branch" onPress={() => void browse(pr.url)}>
+              <Text size="sm">{'#' + pr.number + ' ' + pr.title}</Text>
+              {pr.draft ? <Badge>Entwurf</Badge> : null}
+            </ListItem>
+          ))
+        } />
+      ) : null}
+    </Stack>
+  )
+}
+
+function ProjectFacts({ p, failed }: { p: BoardProject; failed: string | null }) {
+  return (
+    <Stack gap="xs">
+      {failed ? <Callout tone="warning">Aktualisieren fehlgeschlagen, letzter Stand: {failed}</Callout> : null}
+      <Section title="Projekt">
+        <List label="Projekt">
+          {p.name !== p.project ? <ListItem icon="folder" title="Workspace" description={p.name} /> : null}
+          {p.stack ? <ListItem icon="code" title="Stack" description={p.stack} /> : null}
+          {p.providers.length ? <ListItem icon="plug" title="Provider" description={p.providers.join(', ')} /> : null}
+          <ListItem icon="file" title="Design" description={p.design === 'none' ? 'Neu mit /pen-design' : p.design} />
+        </List>
+      </Section>
+    </Stack>
   )
 }
 
 /** "runtime · model", with the provider only when two choices share both. */
 function modelLabel(choices: ModelChoice[]) {
-  return (c: ModelChoice) => `${c.runtime} · ${c.model}` + (choices.filter((o) => o.runtime === c.runtime && o.model === c.model).length > 1 ? ` (${c.provider})` : '')
+  return (c: BoardModelChoice) => `${c.runtime} · ${c.model}` + (choices.filter((o) => o.runtime === c.runtime && o.model === c.model).length > 1 ? ` (${c.provider})` : '')
 }
 
-/** Picking a model keeps the current effort when the new model offers it. */
-function picked(choices: ModelChoice[], effective: ModelChoice | null, value: string): ModelOverride['choice'] {
+function picked(tier: string, choices: ModelChoice[], previous: BoardModelChoice | null, value: string): BoardModelChoice | undefined {
   const c = choices[Number(value)]
-  if (value === 'auto' || !c) return null
-  const effort = effective && c.efforts.includes(effective.effort) ? effective.effort : c.effort
-  return { runtime: c.runtime, provider: c.provider, model: c.model, effort }
+  if (!c) return
+  const model = { runtime: c.runtime, provider: c.provider, model: c.model }
+  // A Pi implementation model pick does not set effort.
+  if (tier === 'implement' && c.runtime === 'pi') return model
+  const effort = previous?.effort && c.efforts.includes(previous.effort) ? previous.effort : c.effort
+  return { ...model, effort }
 }
 
-function ModelPick({ tier, effective, choices, override, disabled }: { tier: string; effective: ModelChoice | null; choices: ModelChoice[]; override: boolean; disabled: boolean }) {
+function ModelPick({ tier, row, saved, disabled }: { tier: string; row?: ModelTier; saved?: BoardModelChoice; disabled: boolean }) {
+  const { effective = null, choices = [], source } = row ?? {}
   const label = modelLabel(choices)
-  const auto = override ? 'Back to Auto' : 'Auto · ' + (effective ? label(effective) : 'no usable model')
-  // status names the route that runs, not the saved override (they differ when it cannot run): an
-  // override row shows that route "in use", keeps every choice pickable and Auto as "Back to Auto".
-  const current = { value: 'current', label: effective ? label(effective) + ' (in use)' : 'No usable model', disabled: true }
-  // shortcut: no effort control, as status names only the route in use, not the saved override an
-  // effort change would rewrite; add one when status reports the configured choice per task.
+  const live = (source === 'override' ? 'CLI-Auswahl · ' : 'Auto · ') + (effective ? label(effective) : 'kein nutzbares Modell')
+  const baseline = { value: 'auto', label: saved ? 'Board-Auswahl löschen' : live, disabled: !saved }
+  const current = saved ? [{ value: 'current', label: `Nur im Board · ${saved.runtime} · ${saved.model} (${saved.provider})`, disabled: true }] : []
   return (
-    <Select label={title(tier) + ' model'} labelHidden value={override ? 'current' : 'auto'} disabled={disabled}
-      options={[{ value: 'auto', label: auto }, ...(override ? [current] : []), ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]}
-      onChange={(v) => void save({ tier, choice: picked(choices, effective, v) })} />
+    <Select label={'Modell für ' + title(tier)} labelHidden value={saved ? 'current' : 'auto'} disabled={disabled}
+      options={[baseline, ...current, ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]}
+      onChange={(v) => {
+        if (v === 'auto' && saved) void save({ tier, choice: null })
+        const choice = picked(tier, choices, saved ?? effective, v)
+        if (choice) void save({ tier, choice })
+      }} />
   )
 }
 
-function ModelRow(props: TaskRow) {
-  const { tier, row, working } = props
+const accountNote: Record<string, string> = { system: ' · Pi-Login nicht verglichen', mismatch: ' · Pi-Login weicht ab, devkit sync ausführen', unverified: ' · Pi-Login ungeprüft', pi_login_unverified: ' · Pi-Login ungeprüft' }
+
+function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row: ModelTier | undefined; working: string | null }) {
   const effective = row?.effective ?? null
-  const choices = row?.choices ?? []
+  const saved = s.boardChoices?.[tier]
+  const warn = health(s, effective)
+  const account = row?.account
   return (
-    <Stack gap="xs">
-      <ModelHead {...props} />
-      {effective || choices.length || row?.source === 'override'
-        ? <ModelPick tier={tier} effective={effective} choices={choices} override={row?.source === 'override'} disabled={working !== null} />
-        : <Text size="xs" muted>No signed-in model for this task.</Text>}
-    </Stack>
-  )
-}
-
-/** Sign-in and quota readings no task badge shows; each reading is dropped only where a badge carries it. */
-function RuntimeProblems({ s }: { s: BoardStatus }) {
-  const badges = (s.tiers ?? []).flatMap((r) => (r.effective ? [{ c: r.effective, badge: health(s, r.effective)?.label }] : []))
-  const onBadge = (m: BoardStatus['models'][number], badge: string) =>
-    badges.some((b) => b.badge === badge && b.c.runtime === m.runtime && b.c.provider === m.provider)
-  const problems = s.models.flatMap((m) => {
-    const readings = [
-      m.loggedIn === false && !onBadge(m, 'signed out') ? 'signed out' : '',
-      m.limited && !onBadge(m, 'limited') ? 'quota limited' : ''
-    ].filter(Boolean)
-    return readings.length ? [{ m, readings }] : []
-  })
-  return problems.length ? (
     <Stack gap="none">
-      {problems.map(({ m, readings }) => (
-        <Text key={m.runtime} size="xs" tone={readings.includes('signed out') ? 'danger' : 'warning'}>
-          {`${m.runtime} · ${m.model}: ${readings.join(', ')}`}
-        </Text>
-      ))}
+      <Item icon="bot" title={title(tier)} value={warn?.label} tone={warn?.tone}
+        help={effective ? (row?.source === 'override' ? 'Eigene Wahl' : 'Auto') + ' · ' + effective.runtime + ' · ' + effective.provider + ' · ' + effective.effort + ' · ' + effective.model : undefined}
+        note={account ? 'Konto ' + (account.status === 'system' ? 'Systemstandard' : account.email ?? account.id) + (accountNote[account.status] ?? '') : undefined}>
+        {working === tier ? <Spinner label={title(tier) + ' wird gespeichert'} labelHidden /> : null}
+      </Item>
+      <Box paddingX="sm" paddingY="xs">
+        {effective || row?.choices.length || saved
+          ? <ModelPick tier={tier} row={row} saved={saved} disabled={working !== null || !!s.boardChoiceError} />
+          : <Text size="xs" muted>Kein angemeldetes Modell für diese Aufgabe.</Text>}
+      </Box>
     </Stack>
-  ) : null
-}
-
-function Models({ s, working }: { s: BoardStatus; working: string | null }) {
-  return (
-    <Collapsible title="Models" defaultOpen>
-      <Stack gap="sm">
-        {s.tiers === null
-          ? <Callout tone="warning">This devkit predates per-task models. Update devkit to choose them here.</Callout>
-          : TASKS.map((tier) => <ModelRow key={tier} s={s} tier={tier} row={s.tiers?.find((r) => r.tier === tier)} working={working} />)}
-        <RuntimeProblems s={s} />
-      </Stack>
-    </Collapsible>
   )
 }
 
-function Tools({ s }: { s: BoardStatus }) {
-  const missing = s.tools.filter((t) => !t.installed)
-  return (
-    <Collapsible title={'Tools · ' + (s.tools.length - missing.length) + '/' + s.tools.length} defaultOpen={missing.length > 0}>
-      {missing.length
-        ? <Text size="sm" tone="warning">Missing: {missing.map((t) => t.name).join(', ')}</Text>
-        : <Text size="sm" muted>All tools installed.</Text>}
-    </Collapsible>
-  )
-}
-
-const NEEDS = new Set(['waiting', 'blocked'])
-
-/** `where` is empty inside a labelled workspace list; an untitled agent there reads by its place. */
-function Agent({ a, where }: { a: WorkAgent; where: string }) {
-  const terminal = a.terminal
-  return (
-    <ListItem icon="agent" title={a.title || where || 'Agent'} description={a.title ? where : undefined}
-      onPress={terminal ? () => void open(terminal) : undefined}>
-      <Badge tone={NEEDS.has(a.state) ? 'warning' : 'neutral'}>{NEEDS.has(a.state) ? 'needs you' : a.state}</Badge>
-    </ListItem>
-  )
-}
-
-function Work() {
-  const w = read(work)
-  const failed = read(workError)
-  const groups = w?.groups ?? []
-  const needs = groups.flatMap((g) => g.agents).filter((a) => NEEDS.has(a.state)).length
-  const prs = w?.prs ?? []
-  const idle = w !== null && !failed && groups.length + prs.length === 0 && !w.coordinator
-  return (
-    <Collapsible title={'Current work' + (needs ? ` · ${needs} need you` : '')} defaultOpen>
-      <Stack gap="xs">
-        {failed ? <Callout tone={w ? 'warning' : 'danger'}>Could not read Orca: {failed}</Callout> : null}
-        {w?.note ? <Text size="xs" tone="warning">{w.note}</Text> : null}
-        {!w && !failed ? <Skeleton lines={3} label="Reading current work" /> : null}
-        {groups.map((g, n) => (
-          // One agent reads as one row; a workspace with several gets its own labelled list.
-          <Stack key={n + g.label} gap="none">
-            {g.agents.length > 1 ? <Text size="xs" muted weight="medium" truncate>{g.label}</Text> : null}
-            <List label={g.label}>
-              {g.agents.map((a, i) => <Agent key={i} a={a} where={g.agents.length > 1 ? '' : g.label} />)}
-            </List>
-          </Stack>
-        ))}
-        {w?.coordinator ? (
-          <List>
-            <ListItem icon="bot" title={w.coordinator.title} description={`${w.coordinator.open} open · ${w.coordinator.done} done`} />
-          </List>
-        ) : null}
-        {prs.length ? (
-          <List label="Open pull requests">
-            {prs.map((pr) => (
-              <ListItem key={pr.number} icon="branch" title={'#' + pr.number + ' ' + pr.title} description={pr.draft ? 'Draft' : undefined}
-                onPress={() => void browse(pr.url)} />
-            ))}
-          </List>
-        ) : null}
-        {idle ? <EmptyState icon="agent" title="Nothing running" /> : null}
-      </Stack>
-    </Collapsible>
-  )
-}
-
-function ProjectFacts({ p, failed }: { p: BoardProject; failed: string | null }) {
-  const items = [
-    { label: 'Workspace', value: p.name },
-    { label: 'Stack', value: p.stack },
-    { label: 'Providers', value: p.providers.join(', ') },
-    { label: 'Design', value: p.design === 'none' ? '' : p.design }
-  ].filter((item) => item.value)
-  return (
-    <Collapsible title="Project" defaultOpen>
-      <Stack gap="xs">
-        {failed ? <Callout tone="warning">Could not refresh, showing the last read: {failed}</Callout> : null}
-        <KeyValue items={items} />
-        {p.design === 'none' ? <Text size="xs" muted>No design canvas yet: start one with /pen-design.</Text> : null}
-      </Stack>
-    </Collapsible>
-  )
-}
-
-function Header({ s, failed, working }: { s: BoardStatus | null; failed: string | null; working: string | null }) {
-  return (
-    <Row justify="between" align="center" gap="xs">
-      <Row gap="xs" align="center">
-        <Image src="assets/mark.png" alt="ONEDOT" size="xs" rounded />
-        <Heading level={2}>devkit</Heading>
-        {s && !s.items.length && !failed ? <Badge tone="success">All good</Badge> : null}
-      </Row>
-      <IconButton icon="refresh" label="Refresh" tooltip="Read devkit status again" variant="ghost" disabled={working !== null} onPress={() => void load()} />
-    </Row>
-  )
-}
-
-function Status({ s, failed, working }: { s: BoardStatus | null; failed: string | null; working: string | null }) {
-  if (!s) return failed ? <Callout tone="danger" title="devkit status failed"><Text size="sm">{failed}</Text></Callout> : <Skeleton lines={4} label="Reading devkit status" />
+/** The sub-page of "Modelle pro Aufgabe": one Auto-or-override picker per task. */
+function ModelsPage({ s, working }: { s: BoardStatus; working: string | null }) {
   return (
     <Stack gap="md">
-      {failed ? (
-        <Callout tone="warning" title="devkit status failed">
-          <Text size="sm">{failed}</Text>
-          <Text size="xs" muted>Showing the last status below.</Text>
-        </Callout>
-      ) : null}
-      {s.items.length ? <Needs s={s} working={working} /> : null}
-      <Version s={s} />
-      <Models s={s} working={working} />
-      <Tools s={s} />
+      <Box direction="row" align="center" gap="xs">
+        <Button size="xs" variant="ghost" onPress={() => set(page, 'board')}>Zurück</Button>
+        <Heading level={3}>Modelle pro Aufgabe</Heading>
+      </Box>
+      {s.boardChoiceError ? <Text size="xs" tone="danger">{s.boardChoiceError}</Text> : null}
+      <Section title="Aufgaben">
+        {s.tiers === null ? <Item icon="warning" title="Dieses devkit kennt keine Modelle pro Aufgabe." tone="warning" note="Aktualisiere devkit, um sie hier zu wählen." /> : null}
+        {TASKS.filter((tier) => s.tiers !== null || s.boardChoices?.[tier]).map((tier) => (
+          <ModelRow key={tier} s={s} tier={tier} row={s.tiers?.find((r) => r.tier === tier)} working={working} />
+        ))}
+      </Section>
     </Stack>
+  )
+}
+
+const AUTO3 = [{ value: 'auto', label: 'Auto' }, { value: 'on', label: 'An' }, { value: 'off', label: 'Aus' }]
+
+function settingsControls(working: string | null) {
+  const cfg = read(settings)
+  // A write's answer replaces what the first read said about that row.
+  const errors = { ...cfg?.errors, ...read(rowErrors) }
+  const pending = read(saving)
+  const values = { ...cfg?.values }
+  const disabled = working !== null || !!cfg?.overlayError
+  if (pending) values[pending.name] = pending.value
+  const configured = (name: string, options: { value: string; label: string }[]) => {
+    const value = cfg?.configuredValues?.[name]
+    if (value !== undefined) return <Text size="xs" muted>Konfiguration: {options.find((o) => o.value === value)?.label ?? value}</Text>
+  }
+  const feedback = (name: string) => pending?.name === name
+    ? <Spinner label="Wird gespeichert" />
+    : errors[name] ? <Text size="xs" tone="danger">{errors[name]}</Text> : null
+  const dropdown = (name: string, label: string, options: { value: string; label: string }[]) => (
+    <Box key={name} paddingX="sm" paddingY="xs" gap="xs">
+      {values[name] === undefined ? <Text size="sm">{label}</Text> : (
+        <Select label={label} value={values[name]} options={options} disabled={disabled} onChange={(v) => void change(name, v)} />
+      )}
+      {configured(name, options)}
+      {feedback(name)}
+    </Box>
+  )
+  const toggle = (name: string, label: string) => (
+    <Box key={name} padding="sm" gap="sm">
+      {values[name] === undefined ? <Text size="sm">{label}</Text> : <Switch label={label} checked={values[name] === 'on'} disabled={disabled} onChange={(on) => void change(name, on ? 'on' : 'off')} />}
+      {configured(name, AUTO3)}
+      {feedback(name)}
+    </Box>
+  )
+  return { cfg, errors, values, dropdown, toggle }
+}
+
+function modelSummary(s: BoardStatus) {
+  const cli = s.tiers?.filter((row) => row.source === 'override').length
+  const saved = Object.values(s.boardChoices ?? {}).filter(Boolean).length
+  return [cli && cli + ' in CLI', saved && saved + ' nur im Board'].filter(Boolean).join(' · ')
+    || (s.tiers === null ? undefined : 'Auto')
+}
+
+/** Settings rows use the Board overlay and read each saved value back. */
+function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
+  const { cfg, errors, values, dropdown, toggle } = settingsControls(working)
+  const ready = cfg && !cfg.error
+  const state = !s.enabled ? 'devkit ist aus' : s.stagedVersion ? 'Update bereit' : s.items.some((i) => i.id === 'update') ? 'Update fällig' : 'Aktuell'
+  const update = s.items.find((i) => i.id === 'update' && i.runnable)
+  return (
+    <Box gap="lg" paddingY="sm">
+      {!cfg ? <Skeleton lines={3} label="Einstellungen werden geladen" /> : null}
+      {cfg?.error ? <Callout tone="warning" title="Einstellungen nicht lesbar"><Text size="sm">{cfg.error}</Text></Callout> : null}
+      {cfg?.overlayError ? <Callout tone="warning" title="Board-Einstellungen nicht lesbar"><Text size="sm">{cfg.overlayError}</Text></Callout> : null}
+      {ready ? <Text size="xs" muted>Gespeicherte Einstellungen gelten nur im Board.</Text> : null}
+      <Section title="Agenten und Modelle">
+        {ready ? [dropdown('codex', 'Codex', AUTO3), dropdown('pi', 'Pi', AUTO3)] : null}
+        <Item icon="bot" title="Modelle pro Aufgabe" help={modelSummary(s)} go onPress={() => set(page, 'models')} />
+      </Section>
+      {ready ? (
+        <Section title="Arbeitsweise">
+          {toggle('auto-commit', 'Auto-Commit')}
+          {dropdown('review-fixes', 'Review-Fixes', [{ value: 'ask', label: 'Fragen' }, { value: 'auto', label: 'Automatisch' }])}
+          {cfg.project ? toggle('auto-push', 'Auto-Push für dieses Projekt') : null}
+          {toggle('e2e-setup', 'E2E-Setup')}
+          {toggle('code-mode', 'Code Mode')}
+        </Section>
+      ) : null}
+      <Section title="Updates">
+        <Item icon="package" title="Version" help={state} value={short(s.version)} />
+        {ready ? dropdown('channel', 'Quelle und Kanal', [...new Set(['stable', 'latest', values.channel].filter(Boolean))].map((c) => ({ value: c, label: c }))) : null}
+        {update ? (
+          <Item icon="download" title="Update">
+            <Button size="xs" variant="outline" disabled={working !== null} onPress={() => fix('update')}>{ACTIONS.update(s)}</Button>
+          </Item>
+        ) : null}
+      </Section>
+      {ready ? (
+        <Section title="Zugriff">
+          <Item icon="globe" title="SSH-Hosts" value={errors.hosts ? undefined : cfg.hosts.length + ' im Board'} note={errors.hosts || undefined} tone={errors.hosts ? 'danger' : undefined} go onPress={() => set(page, 'hosts')} />
+        </Section>
+      ) : null}
+    </Box>
+  )
+}
+
+function ConfiguredHosts({ hosts }: { hosts: string[] | null }) {
+  return (
+    <Section title="In config.json eingetragen">
+      {hosts === null ? <Item icon="warning" title="config.json konnte nach dem Speichern nicht gelesen werden." tone="warning" />
+        : hosts.length ? hosts.map((h) => <Item key={h} icon="globe" title={h} />) : <Item icon="globe" title="Keine Hosts eingetragen" />}
+    </Section>
+  )
+}
+
+/** The configured hosts are read-only; edits change only the Board list. */
+function HostsPage({ working }: { working: string | null }) {
+  const cfg = read(settings)
+  const hosts = cfg?.hosts ?? []
+  const unread = cfg?.error || cfg?.errors.hosts
+  const error = unread || cfg?.overlayError || read(rowErrors).hosts
+  const disabled = working !== null || !!cfg?.overlayError
+  return (
+    <Stack gap="md">
+      <Box direction="row" align="center" gap="xs">
+        <Button size="xs" variant="ghost" onPress={() => set(page, 'board')}>Zurück</Button>
+        <Heading level={3}>SSH-Hosts</Heading>
+      </Box>
+      <Text size="xs" muted>SSH-Freigaben werden hier nicht geändert.</Text>
+      {!unread && cfg ? <ConfiguredHosts hosts={cfg.configuredHosts} /> : null}
+      <Section title="Hostliste nur im Board">
+        {unread ? null : hosts.length ? hosts.map((h) => (
+          <Item key={h} icon="globe" title={h}>
+            <IconButton icon="delete" label={h + ' entfernen'} size="xs" variant="ghost" disabled={disabled} onPress={() => void changeHost('remove', h)} />
+          </Item>
+        )) : <Item icon="globe" title="Keine Hosts im Board" />}
+        <Box paddingX="sm" paddingY="xs">
+          <Input label="Host hinzufügen" placeholder="Host hinzufügen" disabled={!!cfg?.error || disabled} onSubmit={(v) => void changeHost('add', v.trim())} />
+        </Box>
+      </Section>
+      {error ? <Text size="xs" tone="danger">{error}</Text> : null}
+    </Stack>
+  )
+}
+
+function Header({ s, working }: { s: BoardStatus | null; working: string | null }) {
+  const project = read(projectInfo)?.project
+  return (
+    <Box paddingX="xs" direction="row" align="center" justify="between">
+      <Box direction="row" align="center" gap="sm" minWidth={0} shrink>
+        <Image src="assets/mark.png" alt="ONEDOT" size="xs" rounded />
+        <Box gap="none" minWidth={0} shrink>
+          <Heading level={2}>devkit</Heading>
+          {project || s ? <Text size="xs" muted truncate>{project || short(s?.version ?? '')}</Text> : null}
+        </Box>
+      </Box>
+      <IconButton icon="refresh" label="Aktualisieren" tooltip="Board und Specs aktualisieren" variant="ghost" disabled={working !== null} onPress={() => { void load(); void loadSpecs() }} />
+    </Box>
   )
 }
 
@@ -362,13 +690,36 @@ export default function Panel() {
   const working = read(busy)
   const failure = read(note)
   const p = read(projectInfo)
+  const sub = read(page)
+  if (sub !== 'board' && s) {
+    return (
+      <Stack gap="md">
+        {failure ? <Callout tone="danger">{failure}</Callout> : null}
+        {read(statusError) ? <Callout tone="warning" title="devkit status fehlgeschlagen"><Text size="sm">{read(statusError)}</Text></Callout> : null}
+        {sub === 'hosts' ? <HostsPage working={working} /> : <ModelsPage s={s} working={working} />}
+      </Stack>
+    )
+  }
   return (
     <Stack gap="md">
-      <Header s={s} failed={read(statusError)} working={working} />
+      <Header s={s} working={working} />
       {failure ? <Callout tone="danger">{failure}</Callout> : null}
-      <Status s={s} failed={read(statusError)} working={working} />
-      <Work />
-      {p && p.name ? <ProjectFacts p={p} failed={read(projectError)} /> : read(projectError) ? <Callout tone="warning">Could not read the project: {read(projectError)}</Callout> : null}
+      <Tabs label="devkit" value={read(tab)} onChange={(value) => {
+        set(tab, value)
+        if (value === 'settings') void loadSettings()
+      }}>
+        <Tab value="board" label="Übersicht" icon="activity">
+          <Box gap="lg" paddingY="sm">
+            <Decisions />
+            <BoardResults />
+            <StatusSection s={s} failed={read(statusError)} working={working} />
+            {p && p.name ? <ProjectFacts p={p} failed={read(projectError)} /> : read(projectError) ? <Callout tone="warning">Das Projekt konnte nicht gelesen werden: {read(projectError)}</Callout> : null}
+          </Box>
+        </Tab>
+        <Tab value="settings" label="Einstellungen" icon="settings">
+          {s ? <Settings s={s} working={working} /> : <StatusSection s={s} failed={read(statusError)} working={working} />}
+        </Tab>
+      </Tabs>
     </Stack>
   )
 }

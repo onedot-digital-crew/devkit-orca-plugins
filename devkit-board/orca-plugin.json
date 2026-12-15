@@ -5,14 +5,34 @@
   "id": "devkit-board",
   "publisher": "onedot",
   "name": "devkit Board",
-  "version": "0.8.6",
-  "description": "devkit status, version, tools and models in the right sidebar.",
+  "version": "0.14.7",
+  "description": "devkit status, version, tools, models and specs in the right sidebar.",
   "engines": {
-    "orca": ">=1.4.247"
+    "orca": ">=1.4.260"
   },
   "pluginApi": 1,
-  "capabilities": [],
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:launch"
+    }
+  ],
   "contributes": {
+    "events": [{ "on": "agent.status.changed" }],
     "panels": [
       {
         "id": "board",
@@ -20,6 +40,22 @@
         "icon": "terminal",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "specsRun",
+        "title": "Coordinator Run",
+        "description": "Run id of the devkit coordinator. Empty: skip independent review, research and architecture runs.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "specsEnvironment",
+        "title": "Orca server",
+        "description": "Saved Orca server that holds the Run, such as spark-onedot. Empty: this computer.",
+        "type": "string",
+        "default": ""
       }
     ]
   },

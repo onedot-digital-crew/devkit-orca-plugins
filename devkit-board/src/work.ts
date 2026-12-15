@@ -1,30 +1,89 @@
-// Current work and project info, read from Orca and git through the devkit-resolved CLIs.
+// Current work and project info: workspaces and agents from Orca's plugin host API, Runs from the Orca CLI.
 // Everything here is best effort: a missing gh, an unreachable Orca or an empty workspace
 // leaves that section empty, never the whole panel.
 import { readFile, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
 import type { BoardProject, BoardWork } from './protocol'
 
-type Agent = {
-  state?: string
-  conversationName?: string | null
-  taskTitle?: string | null
-  /** `<tabId>:<leafId>`; `terminal list` maps it to a terminal handle. */
-  paneKey?: string | null
-  mainAgent?: { state?: string }
-}
-type Terminal = { handle: string; tabId?: string; leafId?: string }
-type Tree = { displayName?: string; path: string; isActive?: boolean; agents?: Agent[] }
+// A title that quotes an Orca id (`run_ce5aff5565de`) is machine text, not a name.
+const ID = /\b(run|task|ctx)_[0-9a-f]{6,}/
+const named = (s: string | null | undefined) => (s && !ID.test(s) ? s : '')
+// devkit's independent seats (orca_review.rs) title their Task "<role>: independent verdict|opinion".
+const REVIEW_SEAT = /: independent (verdict|opinion)$/
+export type Settings = { run: string; environment: string }
 
-// Orca prefixes a tab's name with its own state ("Ready | barreleye | branch"): not a title.
-const STATE_NAME = /^\w+ \| /
+/** A list Orca cut short is no basis for readiness: fail closed on any truncation marker. */
+export function complete<P extends Record<string, unknown>>(page: P, what: string): P {
+  if (page.page !== undefined && (!page.page || typeof page.page !== 'object' || Array.isArray(page.page))) {
+    throw new Error(what + ' ist unvollständig. Ungültige Seitenangabe.')
+  }
+  const nested = (page.page ?? {}) as Record<string, unknown>
+  const more = [page.truncated, page.hasMore, nested.truncated, nested.hasMore].some((flag) => flag !== undefined && flag !== false)
+  const cursor = [page.nextCursor, nested.nextCursor].some((value) => value !== undefined && value !== null)
+  if (more || cursor) throw new Error(what + ' ist unvollständig. Orca hat die Liste gekürzt.')
+  return page
+}
+
+export const isLocal = (w: { hostId?: string | null }) => w.hostId == null || w.hostId === 'local'
+
+// Handles belong to the server that issued them. Never infer project identity from a name or path.
+async function environment(selector: string, workspace: { hostId: string | null }) {
+  if (!selector || selector === 'local') {
+    if (isLocal(workspace)) return 'local'
+  } else if (workspace.hostId?.startsWith('runtime:')) {
+    const page = await orca<{ environments: { id: string; name: string; runtimeId?: string }[] }>(['environment', 'list'])
+    const matches = complete(page, 'environment list').environments.filter((e) => e.name === selector || e.id === selector)
+    const entry = matches[0]
+    if (matches.length === 1 && entry?.runtimeId && entry.id && workspace.hostId === 'runtime:' + entry.runtimeId) return entry.id
+  }
+  throw new Error('Die Orca-Umgebung passt nicht zum aktiven Workspace.')
+}
+
+/** Orca's run-list is global. Only a coordinator terminal in this project proves membership. */
+export async function target(settings: Settings, scope: Awaited<ReturnType<typeof projectScope>>) {
+  if (!scope.active) return null
+  const env = ['--environment', await environment(settings.environment, scope.active)]
+  const terminals = new Set((await Promise.all(scope.members.map(async (w) => {
+    const page = await host.call('terminal.list', { workspaceId: w.id })
+    return complete(page, 'terminal.list').terminals.map((t) => t.id)
+  }))).flat())
+  if (!terminals.size) return null
+  type Run = { id: string; objective?: string; coordinator_handle?: string | null }
+  const seen = new Set<string>()
+  let found: Run | undefined
+  let cursor: string | undefined
+  do {
+    const page = await orca<{ runs: Run[]; nextCursor?: unknown }>([
+      'orchestration', 'run-list', '--full', '--limit', '100', ...(cursor ? ['--cursor', cursor] : []), ...env
+    ])
+    const { nextCursor, ...rest } = page
+    complete(rest, 'run-list')
+    found ??= page.runs.find((r) => r.coordinator_handle && terminals.has(r.coordinator_handle) &&
+      (!settings.run || settings.run === r.id) && !r.objective?.startsWith('review:') && !REVIEW_SEAT.test(r.objective ?? ''))
+    if (nextCursor == null) break
+    if (typeof nextCursor !== 'string' || !nextCursor.trim() || seen.has(nextCursor) || seen.size >= 99) {
+      throw new Error('run-list ist unvollständig. Orca konnte keine weiteren Seiten laden.')
+    }
+    seen.add(nextCursor)
+    cursor = nextCursor
+  } while (cursor)
+  if (!found) return null
+  return { run: found.id, env, objective: found.objective }
+}
+
+export async function runSettings(api: OrcaWorkerApi): Promise<Settings> {
+  const all = await api.settings.get()
+  return { run: String(all.specsRun ?? ''), environment: String(all.specsEnvironment ?? '') || 'local' }
+}
+
 const NEEDS = new Set(['waiting', 'blocked'])
 const LIVE = new Set([...NEEDS, 'working'])
 
 let orcaBin: string | undefined
 // Bare `orca` can be GNOME's screen reader: ask devkit which binary is Orca.
-async function orca<T>(args: string[]): Promise<T> {
+export async function orca<T>(args: string[]): Promise<T> {
   orcaBin ??= (await devkit(['orca-detect', '--print-bin'], 15_000)).trim()
   const answer = JSON.parse((await run(orcaBin, [...args, '--json'], { timeout: 20_000, maxBuffer: 8 << 20 })).stdout)
   return (answer.result ?? answer) as T
@@ -38,98 +97,107 @@ const best = async <T>(fallback: T, read: () => Promise<T>): Promise<T> => {
   }
 }
 
-type Page = Record<string, unknown> & { truncated?: unknown; totalCount?: unknown; page?: Record<string, unknown> }
+let host: OrcaWorkerApi['host']
+export const useHost = (api: OrcaWorkerApi['host']) => void (host = api)
 
-/**
- * Whether a native list page is complete, after devkit's own contract
- * (rust/devkit/src/support/orca_receipt/inventory.rs): flags at both levels are booleans and false or
- * absent, no cursor remains, and the rows match `totalCount`.
- */
-function complete(page: Page, key: string): boolean {
-  const nested = page.page
-  if (nested !== undefined && (typeof nested !== 'object' || nested === null || Array.isArray(nested))) return false
-  const flags = [page.truncated, page.hasMore, nested?.truncated, nested?.hasMore]
-  const cursors = [page.nextCursor, nested?.nextCursor]
-  return (
-    flags.every((flag) => flag === undefined || flag === false) &&
-    cursors.every((cursor) => cursor === undefined || cursor === null || cursor === '') &&
-    Array.isArray(page[key]) && page[key].length === page.totalCount
+export async function workspaces() {
+  const page = await host.call('workspace.list', { includeStatus: true })
+  return complete(page, 'Workspace-Liste').workspaces
+}
+
+/** The focused workspace, or undefined when Orca names none. */
+export async function activeWorkspace(all?: Awaited<ReturnType<typeof workspaces>>) {
+  const id = (await host.call('workspace.readContext'))?.workspaceId
+  return id ? (all ?? (await workspaces())).find((w) => w.id === id) : undefined
+}
+
+export async function projectScope() {
+  const all = await workspaces()
+  const active = await activeWorkspace(all)
+  const members = active ? all.filter((w) => w.id === active.id ||
+    (active.projectId && w.projectId === active.projectId && w.hostId === active.hostId)) : []
+  return { active, members: members.filter((w) => w.status?.terminalCount !== 0) }
+}
+
+/** Live agents per workspace. The plugin host includes remote workspaces. */
+async function liveGroups() {
+  const scope = await projectScope()
+  const listed = await Promise.all(
+    scope.members.map(async (w) => {
+      const label = w.name || basename(w.path)
+      const occurrences = new Map<string, number>()
+      const byTitle = new Map<string, string[]>()
+      const agents = complete(await host.call('agents.list', { workspaceId: w.id }), 'agents.list').agents
+        .filter((a) => LIVE.has(a.state))
+        .map((a) => {
+          const task = named(a.task?.title)
+          const runtime = a.agent?.replace(/^./, (c) => c.toUpperCase()) || 'Agent'
+          const title = task && task !== label ? task : runtime
+          // Some agents have neither a terminal nor a session. Keep even identical rows addressable.
+          const identity = JSON.stringify([w.id, a.sessionId, a.terminalId, a.sessionId || a.terminalId ? null : a.stateStartedAt])
+          const count = (occurrences.get(identity) ?? 0) + 1
+          occurrences.set(identity, count)
+          const key = identity + ':' + count
+          const keys = byTitle.get(title) ?? []
+          keys.push(key)
+          byTitle.set(title, keys)
+          return { key, title, state: a.state as string, terminal: a.terminalId }
+        })
+      // Number only collisions, in native identity order before the owner-first split.
+      for (const keys of byTitle.values()) keys.sort()
+      for (const a of agents) {
+        const keys = byTitle.get(a.title)
+        if (keys && keys.length > 1) a.title += ' ' + (keys.indexOf(a.key) + 1)
+      }
+      return { workspaceId: w.id, label, agents }
+    })
   )
-}
-
-/** A whole Orca list: an incomplete page is read again at its total, and a list still short fails. */
-async function all<T>(args: string[], key: string): Promise<T[]> {
-  const whole = (page: Page) => (complete(page, key) ? (page[key] as T[]) : null)
-  const first = await orca<Page>(args)
-  const rows = whole(first) ?? (typeof first.totalCount === 'number' ? whole(await orca<Page>([...args, '--limit', String(first.totalCount)])) : null)
-  if (!rows) throw new Error(`orca ${args.join(' ')} returned an incomplete list`)
-  return rows
-}
-
-async function activePath(): Promise<{ trees: Tree[]; active: Tree | undefined }> {
-  const worktrees = await all<Tree>(['worktree', 'ps'], 'worktrees')
-  return { trees: worktrees, active: worktrees.find((t) => t.isActive) }
-}
-
-/** Live agents per workspace, from Orca alone: what both the panel and a terminal click trust. */
-async function liveGroups(): Promise<{ groups: BoardWork['groups']; note: string | null; active: Tree | undefined }> {
-  const { trees, active } = await activePath()
-  // Without terminals the rows still show; the note says why a click cannot open one.
-  let note: string | null = null
-  const terminals = await all<Terminal>(['terminal', 'list'], 'terminals').catch((e: Error) => ((note = 'Agent terminals could not be read: ' + e.message), []))
-  const handles = new Map(terminals.map((t) => [`${t.tabId}:${t.leafId}`, t.handle]))
-  const workspaces = trees.map((tree) => {
-    const label = tree.displayName || basename(tree.path)
-    const agents = (tree.agents ?? [])
-      .map((a) => {
-        const name = a.taskTitle || (a.conversationName && !STATE_NAME.test(a.conversationName) ? a.conversationName : '')
-        return { title: name === label ? '' : name ?? '', state: a.mainAgent?.state ?? a.state ?? '', terminal: (a.paneKey && handles.get(a.paneKey)) || null }
-      })
-      .filter((a) => LIVE.has(a.state))
-    // Untitled agents of one workspace keep distinct names across the owner-first split.
-    return { label, agents: agents.length > 1 ? agents.map((a, i) => ({ ...a, title: a.title || 'Agent ' + (i + 1) })) : agents }
-  })
   // Every agent that needs the owner comes before any working one, still grouped by workspace.
-  const part = (needs: boolean) => workspaces.map((w) => ({ label: w.label, agents: w.agents.filter((a) => NEEDS.has(a.state) === needs) }))
+  const part = (needs: boolean) => listed.map((w) => ({ workspaceId: w.workspaceId, label: w.label, agents: w.agents.filter((a) => NEEDS.has(a.state) === needs) }))
   const groups = [...part(true), ...part(false)].filter((group) => group.agents.length > 0)
-  return { groups, note, active }
+  return { groups, ...scope }
 }
 
-/** A failed workspace read leaves `groups` null with its `error`; PRs and the Run still load. */
-export async function readWork(): Promise<BoardWork> {
+/** A failed workspace read leaves `groups` null with its `error`; project data stays hidden. */
+export async function readWork(api: OrcaWorkerApi): Promise<BoardWork> {
   const live = await liveGroups().catch((e: Error) => e)
   const failed = live instanceof Error
   // Without the active workspace gh would list the worker's own repository; prs stays null instead.
-  const prs = failed || !live.active ? null : await best([], async () => {
-    const out = await run('gh', ['pr', 'list', '--state', 'open', '--limit', '8', '--json', 'number,title,url,isDraft'], { timeout: 15_000, cwd: live.active?.path })
-    return (JSON.parse(out.stdout) as { number: number; title: string; url: string; isDraft: boolean }[]).map((p) => ({ number: p.number, title: p.title, url: p.url, draft: p.isDraft }))
-  })
-  const coordinator = await best<BoardWork['coordinator']>(null, async () => {
-    const [latest] = (await orca<{ runs: { id: string; objective?: string }[] }>(['orchestration', 'run-list', '--limit', '1'])).runs
+  let prs: BoardWork['prs'] = null
+  let prError: string | undefined
+  if (!failed && live.active && isLocal(live.active)) {
+    try {
+      const out = await run('gh', ['pr', 'list', '--state', 'open', '--limit', '8', '--json', 'number,title,url,isDraft'], { timeout: 15_000, cwd: live.active.path })
+      prs = (JSON.parse(out.stdout) as { number: number; title: string; url: string; isDraft: boolean }[]).map((p) => ({ number: p.number, title: p.title, url: p.url, draft: p.isDraft }))
+    } catch {
+      prError = 'Pull Requests konnten nicht geladen werden.'
+    }
+  }
+  const coordinator = failed || !live.active ? null : await best<BoardWork['coordinator']>(null, async () => {
+    const latest = await target(await runSettings(api), live)
     if (!latest) return null
-    const { tasks } = await orca<{ tasks: { status: string }[] }>(['orchestration', 'task-list', '--run', latest.id])
+    const page = await orca<{ tasks: { status: string; title?: string; task_title?: string }[]; truncated?: boolean; hasMore?: boolean; nextCursor?: unknown }>(['orchestration', 'task-list', '--run', latest.run, ...latest.env])
+    const { tasks } = complete(page, 'task-list')
     const done = tasks.filter((t) => t.status === 'completed').length
-    // The objective is the coordinator's whole prompt; only a short first line reads as a title.
-    const line = (latest.objective ?? '').split('\n')[0].trim()
-    return { title: line && line.length <= 60 ? line : 'Coordinator run', open: tasks.length - done, done }
+    // A Run is named by its objective's first line. Without a usable one (empty or quoting ids) the first
+    // open Task names it, except a review seat's Task: that names the seat, not the Run.
+    const line = named((latest.objective ?? '').split('\n')[0].trim())
+    const open = tasks.find((t) => t.status !== 'completed' && !REVIEW_SEAT.test(t.title ?? t.task_title ?? ''))
+    const task = named(open?.title ?? open?.task_title)
+    return { title: line || task || 'Koordination', open: tasks.length - done, done }
   })
-  return failed
-    ? { groups: null, error: live.message, prs, coordinator, note: null }
-    : { groups: live.groups, error: null, prs, coordinator, note: live.note }
+  return failed ? { groups: null, error: live.message, prs, coordinator } : { groups: live.groups, error: null, prs, prError, coordinator }
 }
 
-/** Shows an agent's terminal, only one the current work lists; the answer says why not. */
-export async function openTerminal(terminal: string): Promise<{ ok: boolean; message: string }> {
-  const { groups, note } = await liveGroups()
-  if (!groups.some((group) => group.agents.some((a) => a.terminal === terminal))) return { ok: false, message: note ?? 'This agent is no longer running.' }
-  const answer = await orca<{ navigated?: boolean }>(['terminal', 'switch', '--terminal', terminal])
-  // A switch is only a request until Orca confirms it showed the terminal (Orca #52219).
-  return answer.navigated === true ? { ok: true, message: '' } : { ok: false, message: 'Asked Orca to show the terminal; it did not confirm.' }
+export async function openTerminal(terminalId: string): Promise<{ ok: boolean; message: string }> {
+  const { focused } = await host.call('terminal.focus', { terminalId })
+  return focused ? { ok: true, message: '' } : { ok: false, message: 'Orca hat das Öffnen des Terminals nicht bestätigt.' }
 }
 
 export async function readProject(): Promise<BoardProject> {
-  const { active } = await activePath()
+  const active = await activeWorkspace()
   if (!active) return { name: '', stack: '', providers: [], design: '' }
+  if (!isLocal(active)) return { project: active.project || undefined, name: active.name || basename(active.path), stack: '', providers: [], design: '' }
   const path = active.path
   const stack = await best('', async () => /stack_profile=(\S+)/.exec(await devkit(['detect-stack', path], 15_000))?.[1] ?? '')
   const providers = await best([] as string[], async () => Object.keys(JSON.parse(await readFile(join(path, '.mcp.json'), 'utf8')).mcpServers ?? {}))
@@ -140,5 +208,5 @@ export async function readProject(): Promise<BoardProject> {
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return 'none'
     throw e
   })
-  return { name: active.displayName ?? path, stack, providers, design }
+  return { project: active.project || undefined, name: active.name || basename(path), stack, providers, design }
 }
