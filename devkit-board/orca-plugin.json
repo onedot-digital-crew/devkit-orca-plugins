@@ -5,7 +5,7 @@
   "id": "devkit-board",
   "publisher": "onedot",
   "name": "devkit Board",
-  "version": "0.14.9",
+  "version": "0.14.10",
   "description": "devkit status, version, tools, models and specs in the right sidebar.",
   "engines": {
     "orca": ">=1.4.300"

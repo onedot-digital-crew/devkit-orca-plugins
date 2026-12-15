@@ -148,7 +148,7 @@ function autoPush(repo: string | undefined, data: Config, overlay: Config): stri
   return display(value, 'off') === 'on' ? 'on' : 'off'
 }
 
-function readOverlay(path = join(home(), OVERLAY), validateModels = true) {
+function readOverlay(path = join(home(), OVERLAY)) {
   const saved = readConfig(path)
   if (Object.values(section(saved, 'hosts')).some((value) => typeof value !== 'boolean')) {
     throw new Error(`${OVERLAY}: invalid hosts entry`)
@@ -162,9 +162,7 @@ function readOverlay(path = join(home(), OVERLAY), validateModels = true) {
       throw new Error(`${OVERLAY}: invalid ${key}`)
     }
   }
-  const models = section(saved, 'models')
-  if (validateModels) for (const tier of TIERS) legacyChoice(models, tier)
-  return { saved, models }
+  return { saved, models: section(saved, 'models') }
 }
 
 async function readSettings(cwd?: string) {
@@ -336,7 +334,7 @@ function legacyChoice(models: Config, tier: string) {
 async function boardModelChoices(api: OrcaWorkerApi): Promise<Pick<BoardStatus, 'boardChoices' | 'boardChoiceError' | 'boardChoiceErrors'>> {
   let legacy: Config | undefined
   let boardChoiceError: string | undefined
-  try { legacy = readOverlay(undefined, false).models } catch (error) { boardChoiceError = message(error) }
+  try { legacy = readOverlay().models } catch (error) { boardChoiceError = message(error) }
   const boardChoices: NonNullable<BoardStatus['boardChoices']> = {}
   const boardChoiceErrors: Record<string, string> = {}
   await Promise.all(TIERS.map(async (tier) => {
@@ -354,10 +352,10 @@ async function boardModelChoices(api: OrcaWorkerApi): Promise<Pick<BoardStatus, 
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  activateSpecs(orca, () => storedChoice(orca, 'implement', () => legacyChoice(readOverlay(undefined, false).models, 'implement')))
+  activateSpecs(orca, () => storedChoice(orca, 'implement', () => legacyChoice(readOverlay().models, 'implement')))
   orca.hooks.on('agent.launch.before', (event, next) => {
     if (event.agent !== 'claude' && event.agent !== 'claude-agent-teams') return
-    const setting = get(readOverlay(undefined, false).saved, 'code_mode') ?? display(get(readConfig(join(home(), USER_CONFIG)), 'code_mode'), '')
+    const setting = get(readOverlay().saved, 'code_mode') ?? display(get(readConfig(join(home(), USER_CONFIG)), 'code_mode'), '')
     if (setting !== 'on' && setting !== 'off') return
     const name = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'
     return next({ ...event, env: { ...event.env, [name]: setting === 'off' || event.env[name] === '0' ? '0' : '1' } })
@@ -432,7 +430,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('board.models', async ({ workspaceId }) => {
     try {
-      const root = await activeProject(workspaceId)
+      const active = await activeWorkspace()
+      if (!active || active.id !== workspaceId) throw new Error(changed)
+      const root = localPath(active)
+      if (!root) return { choices: [], error: 'Die Modellliste ist nur in einem lokalen Workspace verfügbar.' }
       const models = await catalog(root)
       if (await activeProject(workspaceId) !== root) throw new Error(changed)
       return models

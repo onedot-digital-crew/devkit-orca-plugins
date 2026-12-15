@@ -491,10 +491,9 @@ function modelLabel(choices: ModelChoice[]) {
   return (c: BoardModelChoice) => `${c.runtime} · ${c.model}` + (choices.filter((o) => o.runtime === c.runtime && o.model === c.model).length > 1 ? ` (${c.provider})` : '')
 }
 
-function modelOptions(choices: ModelChoice[], effective?: ModelChoice | null, overridden?: boolean, saved?: BoardModelChoice) {
+function modelOptions(choices: ModelChoice[], saved?: BoardModelChoice) {
   const label = modelLabel(choices)
-  const live = (overridden ? 'CLI-Auswahl' : 'Auto') + (effective ? ' · ' + label(effective) : '')
-  const baseline = { value: 'auto', label: saved ? 'Zurück zu Auto' : live, disabled: !saved }
+  const baseline = { value: 'auto', label: saved ? 'Zurück zu Auto' : 'Auto', disabled: !saved }
   const current = saved ? [{ value: 'current', label: `${saved.runtime} · ${saved.model} (${saved.provider})`, disabled: true }] : []
   return [baseline, ...current, ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]
 }
@@ -520,12 +519,12 @@ function EffortPick({ tier, saved, choice, disabled }: { tier: string; saved: Bo
   )
 }
 
-function ModelPick({ tier, row, saved, choices, disabled }: { tier: string; row?: ModelTier; saved?: BoardModelChoice; choices: ModelChoice[]; disabled: boolean }) {
+function ModelPick({ tier, saved, choices, disabled }: { tier: string; saved?: BoardModelChoice; choices: ModelChoice[]; disabled: boolean }) {
   const offered = saved && choices.find((c) => c.runtime === saved.runtime && c.provider === saved.provider && c.model === saved.model)
   return (
     <Stack gap="xs">
       <Select label={'Modell für ' + title(tier)} labelHidden value={saved ? 'current' : 'auto'} disabled={disabled}
-        options={modelOptions(choices, row?.effective, row?.source === 'override', saved)}
+        options={modelOptions(choices, saved)}
         onChange={(v) => {
           if (v === 'auto' && saved) return void save({ tier, choice: null })
           const c = choices[Number(v)]
@@ -547,17 +546,26 @@ function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row
   const saved = s.boardChoices?.[tier]
   const warn = health(s, effective)
   const account = row?.account
+  const cliOverride = row?.source === 'override'
+  const cliSource = cliOverride ? 'CLI-Auswahl' : 'CLI-Auto'
+  const help = effective
+    ? [cliSource, effective.runtime, effective.provider, effective.effort, effective.model].join(' · ')
+    : cliOverride ? cliSource : undefined
   return (
     <Stack gap="none">
       <Item icon="bot" title={title(tier)} value={warn?.label} tone={warn?.tone}
-        help={effective ? (row?.source === 'override' ? 'Eigene Wahl' : 'Auto') + ' · ' + effective.runtime + ' · ' + effective.provider + ' · ' + effective.effort + ' · ' + effective.model : undefined}
+        help={help}
         note={account ? 'Konto ' + (account.status === 'system' ? 'Systemstandard' : account.email ?? account.id) + (accountNote[account.status] ?? '') : undefined}>
         {working === tier ? <Spinner label={title(tier) + ' wird gespeichert'} labelHidden /> : null}
       </Item>
       <Box paddingX="sm" paddingY="xs">
-        {s.boardChoiceErrors?.[tier] ? <Text size="xs" tone="danger">{s.boardChoiceErrors[tier]}</Text>
-          : <ModelPick tier={tier} row={row} saved={saved} choices={modelChoices(s.workspaceId, row)}
-            disabled={working !== null} />}
+        {s.boardChoiceErrors?.[tier] ? (
+          <Stack gap="xs">
+            <Text size="xs" tone="danger">{s.boardChoiceErrors[tier]}</Text>
+            <Button size="xs" variant="outline" disabled={working !== null}
+              onPress={() => void save({ tier, choice: null })}>Zurück zu Auto</Button>
+          </Stack>
+        ) : <ModelPick tier={tier} saved={saved} choices={modelChoices(s.workspaceId, row)} disabled={working !== null} />}
       </Box>
     </Stack>
   )
