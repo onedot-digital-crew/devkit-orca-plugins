@@ -5,8 +5,8 @@
   "id": "devkit-board",
   "publisher": "onedot",
   "name": "devkit Board",
-  "version": "0.14.12",
-  "description": "devkit status, version, tools, models and specs in the right sidebar.",
+  "version": "0.15.1",
+  "description": "devkit Run overview, specs, issues and setup in the right sidebar.",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -29,6 +29,9 @@
     },
     {
       "kind": "agent:launch"
+    },
+    {
+      "kind": "notifications:show"
     }
   ],
   "contributes": {
@@ -42,6 +45,11 @@
         "entry": "src/panel.tsx",
         "ui": "components"
       }
+    ],
+    "commands": [{ "id": "open-board", "title": "devkit Board öffnen" }],
+    "keybindings": [{ "command": "open-board", "key": "Mod+Alt+D" }],
+    "statusBarItems": [
+      { "id": "board", "text": "devkit", "icon": "terminal", "tooltip": "devkit Board öffnen", "command": "open-board" }
     ],
     "settings": [
       {

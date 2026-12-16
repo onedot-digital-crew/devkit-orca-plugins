@@ -168,6 +168,8 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
   const blocked = row.group === 'blocked'
   return (
     <Stack gap="xs">
+      <Box direction="row" align="start" gap="xs">
+        <Box grow minWidth={0}>
       <Collapsible title={title} open={read(detail) === key} onChange={(open) => {
         set(detail, open ? key : null)
         set(asking, null)
@@ -177,13 +179,15 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
           {!blocked ? <SpecMeta row={row} /> : null}
           {row.gates.map((gate) => <Decision key={gate.id} gate={gate} working={working} />)}
           <Row gap="xs" wrap align="center">
-            {workspaceId && row.file ? <Button size="xs" icon="file" variant="outline" onPress={() => openSpec(workspaceId, row.id)}>In Orca öffnen</Button> : null}
             {workspaceId && row.terminal ? <Button size="xs" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
             {row.task?.pr ? <Button size="xs" variant="outline" onPress={() => browse(row.task?.pr ?? '')}>Pull Request öffnen</Button> : null}
           </Row>
           {row.group === 'ready' ? <StartSpec id={row.id} working={working} /> : null}
         </Stack>
       </Collapsible>
+        </Box>
+        {workspaceId && row.file ? <Button size="xs" icon="file" variant="ghost" onPress={() => openSpec(workspaceId, row.id)}>Öffnen</Button> : null}
+      </Box>
       {blocked ? <SpecMeta row={row} /> : null}
     </Stack>
   )
@@ -220,7 +224,7 @@ export function Decisions() {
       {wakeRetries.map(({ id, taskId }) => (
         <Callout key={taskId} tone="warning">
           <Stack gap="xs">
-            <Text size="sm">Task {taskId} für Spec {id} existiert. Der Koordinator wurde nicht erreicht.</Text>
+            <Text size="sm">Task {taskId} für {/^\d+$/.test(id) ? 'Spec ' + id : id} existiert. Der Koordinator wurde nicht erreicht.</Text>
             <Confirm id={'wake:' + taskId} label="Erneut wecken" disabled={working} onPress={() => void retryWake(taskId)} />
           </Stack>
         </Callout>

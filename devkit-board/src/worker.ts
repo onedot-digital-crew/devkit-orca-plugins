@@ -4,9 +4,9 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
-import type { BoardModelChoice, BoardStatus, ModelTier } from './protocol'
+import type { BoardModelChoice, BoardRunView, BoardStatus, ModelTier, Snapshot } from './protocol'
 import activateSpecs from './specs-worker'
-import { activeWorkspace, catalog, complete, isLocal, modelArgs, openTerminal, orca as orcaCli, readProject, readWork, RUNTIMES, TIERS } from './work'
+import { activeWorkspace, catalog, isLocal, launchModel, modelArgs, openTerminal, orca as cli, projectKey, readProject, readRun, RUNTIMES, TIERS } from './work'
 
 // A click may run only these items; the sign-in fixes are interactive and stay copy-only.
 const RUNNABLE = new Set(['missing_tools', 'update', 'disabled'])
@@ -257,31 +257,6 @@ const message = (error: unknown) => String((error as Error).message || error).sl
 const changed = 'Workspace gewechselt. Bitte das Board aktualisieren.'
 type Workspace = Awaited<ReturnType<typeof activeWorkspace>>
 const localPath = (w: Workspace) => w && isLocal(w) ? w.path : undefined
-const OPENCODE_SETTING = 'opencode2-consent'
-const OPENCODE_ENDPOINT = 'opencode/deepseek-v4.1-flash-free'
-
-function consentKey(w: Workspace): string | undefined {
-  // Legacy path-derived IDs can be reused by an unrelated worktree.
-  if (w?.kind !== 'worktree' || !w.projectId || !localPath(w) || !w.id.startsWith('identity:wt2:local:')) return
-  return `opencode2-consent:${w.projectId}:${w.id}`
-}
-
-async function unavailableEndpoint(path: string): Promise<string | null> {
-  const inventory = await orcaCli<{ models?: { id: string }[] }>([
-    'agent', 'models', '--agent', 'opencode2', '--environment', 'local', '--worktree', `path:${path}`
-  ], 2_000).catch(() => null)
-  if (inventory) {
-    try {
-      const { models } = complete(inventory, 'Orcas Modellliste für OpenCode 2')
-      if (Array.isArray(models)) return models.some((model) => model?.id === OPENCODE_ENDPOINT)
-        ? null : 'Der Endpunkt fehlt in Orcas Modellliste.'
-    } catch (error) {
-      return message(error)
-    }
-  }
-  return 'Orcas Modellliste für OpenCode 2 ist nicht verfügbar.'
-}
-
 async function activeProject(workspaceId?: string | null): Promise<string> {
   const active = await activeWorkspace()
   const cwd = localPath(active)
@@ -351,22 +326,134 @@ async function boardModelChoices(api: OrcaWorkerApi): Promise<Pick<BoardStatus, 
   return { boardChoices, boardChoiceErrors, ...(boardChoiceError ? { boardChoiceError } : {}) }
 }
 
+const SNAPSHOT = 'snapshot'
+const NOTIFIED = 'notified'
+const STARTING = 120_000
+
+/** The Run view of the active workspace: stored as the next first paint, mirrored in the status bar, announced once per question. */
+function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardModelChoice | undefined>): void {
+  const launched = new Map<string, number>()
+  let reading: Promise<BoardRunView> | undefined
+  let bar = ''
+  const launching = new Set<string>()
+  const projects = new Set<string>()
+  let notified: Set<string> | undefined
+  // fallow-ignore-next-line complexity
+  async function publish(view: BoardRunView) {
+    const { run, workspaceId } = view
+    if (!run || !workspaceId) return void (await setBar('devkit', false, 'Kein Workspace · Board öffnen'))
+    const stored = (await orca.storage.get(SNAPSHOT) ?? {}) as Record<string, Snapshot>
+    if (JSON.stringify(stored[workspaceId]?.run) !== JSON.stringify(run)) {
+      const kept = Object.entries(stored).filter(([id]) => id !== workspaceId).sort(([, a], [, b]) => b.at - a.at).slice(0, 7)
+      await orca.storage.set(SNAPSHOT, { ...Object.fromEntries(kept), [workspaceId]: { v: 1, at: view.at, run } })
+    }
+    const working = run.cards.filter((c) => c.state === 'working').length
+    const needs = run.cards.filter((c) => c.state === 'needs')
+    await setBar(run.holder ? 'devkit · ' + working + ' arbeiten · ' + needs.length + ' braucht dich' : 'devkit', needs.length > 0, run.holder ? 'Coordinator läuft · Board öffnen' : 'Kein Coordinator · Board öffnen')
+    notified ??= new Set((await orca.storage.get(NOTIFIED) ?? []) as string[])
+    // Keyed by Run, so a project switch neither forgets nor repeats a question.
+    const runId = run.holder?.run ?? ''
+    const now = needs.map((c) => JSON.stringify([runId, c.gate ?? c.key, c.question]))
+    for (const [i, card] of needs.entries()) {
+      if (notified.has(now[i])) continue
+      await orca.host.call('notifications.show', { title: card.title, body: card.question ?? '' })
+    }
+    // A question that is answered and asked again is new.
+    const others = [...notified].filter((key) => (JSON.parse(key) as string[])[0] !== runId)
+    if (others.length + now.length !== notified.size || now.some((key) => !notified!.has(key))) {
+      notified = new Set([...others, ...now])
+      await orca.storage.set(NOTIFIED, [...notified])
+    }
+  }
+  async function setBar(text: string, warn: boolean, tooltip: string) {
+    if (text === bar) return
+    bar = text
+    await orca.host.call('statusBar.update', { id: 'board', text, tone: warn ? 'warning' : 'neutral', tooltip })
+  }
+  // One read at a time: the agent events, the panel's poll and a button press share its answer. A shared read that began in
+  // another workspace is not handed to the one in focus now; that caller reads again.
+  const shared = () => reading ??= (async () => {
+    const view = await readRun(orca, launched)
+    // Counts and notifications belong to the project in focus now.
+    const active = (await orca.host.call('workspace.readContext').catch(() => null))?.workspaceId ?? null
+    if (view.workspaceId === active) await publish(view).catch((e) => orca.log('publish: ' + message(e)))
+    return view
+  })().finally(() => { reading = undefined })
+  // fallow-ignore-next-line complexity
+  const refresh = async () => {
+    const active = (await orca.host.call('workspace.readContext').catch(() => null))?.workspaceId ?? null
+    if (!active) { await setBar('devkit', false, 'Kein Workspace · Board öffnen'); return { workspaceId: null, at: Date.now(), run: null, error: null } }
+    const view = await shared()
+    return view.workspaceId === active ? view : shared()
+  }
+  orca.panels.handle('board.run', refresh)
+  // fallow-ignore-next-line complexity
+  orca.panels.handle('board.coordinator', async ({ workspaceId }) => {
+    // The lock is taken before the first await: a second press finds it.
+    if (launching.has(workspaceId)) return { ok: false, message: 'Der Coordinator wird bereits gestartet.' }
+    launching.add(workspaceId)
+    let key = workspaceId
+    let owner = false
+    try {
+      const active = await activeWorkspace()
+      if (!active || active.id !== workspaceId) throw new Error(changed)
+      // Sibling workspaces share the project: one lock for all of them, taken before the next await.
+      key = projectKey(active)
+      if (projects.has(key) || Date.now() - (launched.get(key) ?? 0) < STARTING) throw new Error('Der Coordinator wird bereits gestartet.')
+      projects.add(key)
+      owner = true
+      launched.set(key, Date.now())
+      const view = await readRun(orca)
+      if (view.workspaceId !== workspaceId) throw new Error(changed)
+      if (view.error || !view.run) throw new Error(view.error ?? 'Kein Workspace aktiv.')
+      if (view.run.holder) throw new Error('Ein Coordinator läuft bereits.')
+      const choice = await implementation()
+      const args = choice?.runtime === 'claude' && isLocal(active) ? await modelArgs(choice, active.path) : null
+      if ((await activeWorkspace())?.id !== workspaceId) throw new Error(changed)
+      if (args) await launchModel(args, active.path, workspaceId, '/coordinate')
+      else await orca.host.call('agent.launch', { workspaceId, agent: 'claude', prompt: '/coordinate' })
+      // The grace period before the Run shows the coordinator starts when the launch returns.
+      launched.set(key, Date.now())
+      return { ok: true, message: 'Coordinator gestartet.' }
+    } catch (error) {
+      if (owner) launched.delete(key)
+      return { ok: false, message: message(error) }
+    } finally {
+      launching.delete(workspaceId)
+      if (owner) projects.delete(key)
+    }
+  })
+  // Orca's own CLI shows a panel; the worker API has no call for it.
+  orca.commands.register('open-board', async () => {
+    try {
+      await cli(['plugin', 'open', 'onedot.devkit-board', '--panel', 'board'])
+    } catch (error) {
+      orca.log('open-board: ' + message(error))
+    }
+  })
+  const states = new Map<string, string>()
+  // Orca repeats a status while an agent runs; the Run is read again only when a pane's state moves.
+  // fallow-ignore-next-line complexity
+  orca.events.on('agent.status.changed', async (e) => {
+    const state = e.mainAgent?.state ?? e.state
+    if (states.get(e.paneKey) === state) return
+    states.set(e.paneKey, state)
+    const view = await refresh()
+    // A read that began before a workspace switch is not posted to the panel of the new one.
+    if (view.workspaceId === ((await orca.host.call('workspace.readContext').catch(() => null))?.workspaceId ?? null)) orca.panels.post('board.run', view)
+  })
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
-  activateSpecs(orca, () => storedChoice(orca, 'implement', () => legacyChoice(readOverlay().models, 'implement')))
+  const implementation = () => storedChoice(orca, 'implement', () => legacyChoice(readOverlay().models, 'implement'))
+  activateSpecs(orca, implementation)
+  activateRun(orca, implementation)
   orca.hooks.on('agent.launch.before', (event, next) => {
     if (event.agent !== 'claude' && event.agent !== 'claude-agent-teams') return
     const setting = get(readOverlay().saved, 'code_mode') ?? display(get(readConfig(join(home(), USER_CONFIG)), 'code_mode'), '')
     if (setting !== 'on' && setting !== 'off') return
     const name = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'
     return next({ ...event, env: { ...event.env, [name]: setting === 'off' || event.env[name] === '0' ? '0' : '1' } })
-  })
-  // Orca repeats a status while an agent runs; the panel reads again only when a pane's state moves.
-  const states = new Map<string, string>()
-  orca.events.on('agent.status.changed', async (e) => {
-    const state = e.mainAgent?.state ?? e.state
-    if (states.get(e.paneKey) === state) return
-    states.set(e.paneKey, state)
-    await orca.panels.post('board.agents', null)
   })
   orca.panels.handle('board.status', async () => {
     try {
@@ -383,36 +470,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('board.settings', async () => {
     const active = await activeWorkspace().catch(() => undefined)
     const cwd = localPath(active)
-    const key = consentKey(active)
-    const [settings, saved, unavailable] = await Promise.all([
-      readSettings(cwd).then(
-        (settings) => ({ error: null, ...settings }),
-        (error: unknown) => ({ error: message(error), values: {} as Record<string, string>, configuredValues: {}, errors: {} as Record<string, string>, hosts: [], configuredHosts: [] })
-      ),
-      key ? orca.storage.get(key).then(
-        (value) => ({ value, error: null }),
-        (error: unknown) => ({ value: null, error: message(error) })
-      ) : null,
-      // shortcut: the Board polls inventory with settings; split the reads if catalog latency delays settings.
-      key && cwd ? unavailableEndpoint(cwd) : null
-    ])
-    const view = { ...settings, project: !!cwd, workspaceId: active?.id ?? null }
-    if (!saved) return view
-    if (saved.error) view.errors[OPENCODE_SETTING] = saved.error
-    else view.values[OPENCODE_SETTING] = saved.value === OPENCODE_ENDPOINT ? 'on' : 'off'
-    return { ...view, openCode: { endpoint: OPENCODE_ENDPOINT, stored: typeof saved.value === 'string' ? saved.value : null, unavailable } }
+    const settings = await readSettings(cwd).then(
+      (settings) => ({ error: null, ...settings }),
+      (error: unknown) => ({ error: message(error), values: {} as Record<string, string>, configuredValues: {}, errors: {} as Record<string, string>, hosts: [], configuredHosts: [] })
+    )
+    return { ...settings, project: !!cwd, workspaceId: active?.id ?? null }
   })
 
-  orca.panels.handle('board.setting', async ({ name, value, workspaceId, endpoint }) => {
+  orca.panels.handle('board.setting', async ({ name, value, workspaceId }) => {
     try {
-      if (name === OPENCODE_SETTING) {
-        if (endpoint !== OPENCODE_ENDPOINT || !ONOFF.includes(value)) throw new Error('Endpunkt oder Einstellung geändert. Bitte das Board aktualisieren.')
-        const active = await activeWorkspace()
-        const key = consentKey(active)
-        if (!key || active?.id !== workspaceId || (await orca.host.call('workspace.readContext'))?.workspaceId !== workspaceId) throw new Error(changed)
-        if (value === 'on') await orca.storage.set(key, endpoint)
-        else await orca.storage.delete(key)
-      } else if (name === 'auto-push') await saveAutoPush(value, workspaceId)
+      if (name === 'auto-push') await saveAutoPush(value, workspaceId)
       else saveSetting(name, value)
       return { ok: true, message: '', value }
     } catch (error) {
@@ -462,7 +529,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
-  orca.panels.handle('board.work', async () => readWork(orca))
   orca.panels.handle('board.project', async () => readProject())
   orca.panels.handle('board.open', async ({ terminal }) => {
     try {

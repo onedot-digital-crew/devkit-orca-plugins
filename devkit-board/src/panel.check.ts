@@ -13,7 +13,7 @@ const tiers = [
   { tier: 'review', source: 'override', effective: opus, choices: [sol, terra, opus] }
 ]
 const status = (extra: Record<string, unknown>) => ({
-  error: null, enabled: true, version: '0.80.1-dev.1796549958.a9220175', stagedVersion: null, channel: 'latest',
+  error: null, enabled: true, version: '0.81.2', stagedVersion: null, channel: 'latest',
   checkedAt: Date.now() - 7 * 60_000, items: [], tools: [{ name: 'jq', installed: true, outdated: false }],
   models: [
     { runtime: 'claude', provider: 'anthropic', model: 'opus', loggedIn: true, limited: false },
@@ -22,16 +22,31 @@ const status = (extra: Record<string, unknown>) => ({
   ],
   tiers, ...extra
 })
-const work = {
-  groups: [
-    { label: 'Research', agents: [{ title: '', state: 'waiting', terminal: 'term_r' }] },
-    { label: 'Shop rebuild', agents: [{ title: 'Checkout redesign', state: 'working', terminal: 'term_o' }, { title: 'Review open fixes', state: 'working', terminal: 'term_p' }] }
-  ],
-  prs: [{ number: 42, title: 'Add the checkout page', url: 'https://example.com/pr/42', draft: false }],
-  coordinator: { title: 'Coordinator run', open: 3, done: 5 },
-  error: null
+const ago = (min: number) => Date.now() - min * 60_000
+const card = (key: string, state: string, title: string, host: string, extra: Record<string, unknown> = {}) => ({
+  key, state, title, agent: 'Codex · gpt-6.2-sol', host, since: ago(12), terminal: host === 'Lokal' ? 'term_' + key : null,
+  phase: 0, detail: null, question: null, pr: null, ...extra
+})
+const run = {
+  holder: { run: 'run_demo', host: 'Lokal', agent: 'Claude', model: 'sonnet', since: ago(190), terminal: 'term_c' }, starting: false, merged: 4,
+  cards: [
+    card('t1', 'needs', 'Checkout redesign', 'spark-onedot', { phase: 0, question: 'Keep the legacy cart route for one more release?' }),
+    card('t2', 'working', 'Search index rebuild', 'spark-onedot', { phase: 1, detail: 'Review 2/2', pr: { number: 42, url: 'https://example.com/pull/42' } }),
+    card('t3', 'working', 'Invoice export', 'Lokal', { phase: 2, detail: 'CI 14/18', pr: { number: 43, url: 'https://example.com/pull/43' } }),
+    card('t4', 'idle', 'Nightly backups', 'Lokal', { phase: 3, detail: 'Auto-Merge an', pr: { number: 44, url: 'https://example.com/pull/44' } }),
+    card('t5', 'done', 'Account settings', 'Lokal', { phase: 3 })
+  ]
 }
-const project = { name: 'shop', stack: 'nuxt', providers: ['codegraph', 'context7'], design: '1 .pen canvas' }
+const runView = (extra: Record<string, unknown> = {}) => ({ workspaceId: 'w1', at: Date.now(), run, error: null, ...extra })
+const issue = (number: number, title: string, labels: string[], extra: Record<string, unknown> = {}) => ({ number, title, url: 'https://example.com/issues/' + number, createdAt: ago(60 * 24 * number % 9), labels, cluster: labels.find((l) => l.startsWith('cluster:')) ?? null, running: false, ...extra })
+const issues = { workspaceId: 'w1', error: null, run: 'run_demo', issues: [
+  issue(4224, 'Cart total ignores the voucher', ['bug']),
+  issue(4231, 'Review comments lose their thread', ['cluster:review']),
+  issue(4232, 'Review summary shows a stale count', ['cluster:review']),
+  issue(4233, 'Review banner overlaps the diff', ['cluster:review']),
+  issue(4240, 'Export the invoice as CSV', ['feature'], { running: true })
+] }
+const project = { name: 'shop', project: 'shop', stack: 'nuxt', providers: ['codegraph', 'context7'], design: '1 .pen canvas' }
 
 // Sample coordinator data for the combined Board scenarios.
 const row = (id: string, title: string, group: string, label: string, tone: string, extra: Record<string, unknown> = {}) => ({
@@ -56,21 +71,33 @@ const specs = {
 
 const base = {
   'board.status': () => status({}),
-  'board.work': () => work,
+  'board.run': () => runView(),
+  'issues.read': () => issues,
   'board.project': () => project,
   'board.settings': () => ({ workspaceId: 'w1', project: true, error: null, values: { 'auto-push': 'off', codex: 'auto', pi: 'auto', 'auto-commit': 'on', 'review-fixes': 'auto', 'code-mode': 'on', 'e2e-setup': 'on', channel: 'latest' }, hosts: ['build.example.org'], configuredHosts: ['build.example.org'], configuredValues: { 'auto-commit': 'off', channel: 'stable' }, errors: {} })
 }
 
+const tabs = (name: string, extra: Record<string, unknown> = {}) => ({ persisted: { plugin: { tab: name } }, requests: { ...base, ...specs.good.requests, ...extra } })
+
 export default defineCheck({
+  // One scenario per view: the reference PNGs in design/orca-board-reference/ show the same.
+  'run-overview': tabs('overview'),
+  'no-coordinator': tabs('overview', { 'board.run': () => runView({ run: { ...run, holder: null } }) }),
+  'two-coordinators': tabs('overview', { 'board.run': () => runView({ run: null, error: 'Mehrere Koordinator-Runs passen zu diesem Projekt: run_a, run_b. Bitte nur einen behalten.' }) }),
+  loading: { results: { 'workspace.readContext': { workspaceId: 'w1', branch: 'main', displayName: 'shop', terminals: [] } }, storage: { snapshot: { w1: { v: 1, at: ago(6), run } } }, requests: { ...base, ...specs.good.requests, 'board.run': () => { throw new Error('Orca ist nicht erreichbar.') } } },
+  'specs-tab': tabs('specs'),
+  'issues-tab': tabs('issues'),
+  'issues-without-gh': tabs('issues', { 'issues.read': () => ({ ...issues, issues: [], error: 'GitHub nicht angemeldet' }) }),
+  'setup-tab': tabs('setup'),
   good: { requests: { ...base, ...specs.good.requests } },
   broken: { requests: { ...base, ...specs.broken.requests } },
   empty: { requests: { ...base, ...specs.empty.requests,
     'board.project': () => ({ name: '' }),
-    'board.work': () => ({ groups: [], error: null, prs: [], coordinator: null })
+    'board.run': () => runView({ run: { holder: null, starting: false, cards: [], merged: 0 } })
   } },
   backlog: { theme: 'light', requests: { ...base,
     'board.project': () => ({ ...project, project: 'shop' }),
-    'board.work': () => ({ ...work, prs: null, prError: 'Pull Requests konnten nicht geladen werden.' }),
+    'board.run': () => runView({ error: 'Orca konnte den Run nicht lesen: Orca ist nicht erreichbar.' }),
     'specs.read': () => ({ workspaceId: 'w1', error: null, run: null, doneCount: 15, rows: [
       ...Array.from({ length: 18 }, (_, i) => row(String(3100 + i), 'Checkout', 'planned', i ? 'Entwurf' : 'Pausiert', 'neutral')),
       ...Array.from({ length: 10 }, (_, i) => row(String(3000 + i), 'Design', 'done', 'Erledigt', 'success')),
@@ -92,7 +119,7 @@ export default defineCheck({
           { runtime: 'pi', provider: 'openai-codex', model: 'gpt-6.2-sol', loggedIn: true, limited: true }
         ]
       }),
-      'board.work': () => ({ groups: [], error: null, prs: [], coordinator: null }),
+      'board.run': () => runView({ run: { holder: null, starting: false, cards: [], merged: 0 } }),
       'board.project': () => ({ name: 'shop', stack: '', providers: [], design: 'none' })
     }
   }

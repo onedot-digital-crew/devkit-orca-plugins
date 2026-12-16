@@ -1,11 +1,10 @@
-// Current work and project info: workspaces and agents from Orca's plugin host API, Runs from the Orca CLI.
-// Everything here is best effort: a missing gh, an unreachable Orca or an empty workspace
-// leaves that section empty, never the whole panel.
+// The coordinator Run and project info: workspaces from Orca's plugin host API, Runs and dispatches from the Orca CLI.
+// A missing gh leaves the cards on Umsetzen; a failed Orca read is reported beside the last data, never instead of it.
 import { readFile, readdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
-import type { BoardModelChoice, BoardProject, BoardWork, ModelChoice } from './protocol'
+import type { BoardCard, BoardModelChoice, BoardProject, BoardRunView, ModelChoice } from './protocol'
 
 // A title that quotes an Orca id (`run_ce5aff5565de`) is machine text, not a name.
 const ID = /\b(run|task|ctx)_[0-9a-f]{6,}/
@@ -27,6 +26,8 @@ export function complete<P extends Record<string, unknown>>(page: P, what: strin
 }
 
 export const isLocal = (w: { hostId?: string | null }) => w.hostId == null || w.hostId === 'local'
+/** One project on one host: sibling workspaces share it, so a coordinator start is locked per project. */
+export const projectKey = (w: { id: string; projectId?: string | null; hostId?: string | null }) => (w.projectId ?? w.id) + ':' + (w.hostId ?? 'local')
 
 // Handles belong to the server that issued them. Never infer project identity from a name or path.
 async function environment(selector: string, workspace: { hostId: string | null }) {
@@ -45,14 +46,14 @@ async function environment(selector: string, workspace: { hostId: string | null 
 export async function target(settings: Settings, scope: Awaited<ReturnType<typeof projectScope>>) {
   if (!scope.active) return null
   const env = ['--environment', await environment(settings.environment, scope.active)]
-  const terminals = new Set((await Promise.all(scope.members.map(async (w) => {
+  const terminals = new Map((await Promise.all(scope.members.map(async (w) => {
     const page = await host.call('terminal.list', { workspaceId: w.id })
-    return complete(page, 'terminal.list').terminals.map((t) => t.id)
+    return complete(page, 'terminal.list').terminals.map((t) => [t.id, w] as const)
   }))).flat())
   if (!terminals.size) return null
-  type Run = { id: string; objective?: string; coordinator_handle?: string | null }
+  type Run = { id: string; objective?: string; coordinator_handle?: string | null; created_at?: string }
   const seen = new Set<string>()
-  let found: Run | undefined
+  const found: Run[] = []
   let cursor: string | undefined
   do {
     const page = await orca<{ runs: Run[]; nextCursor?: unknown }>([
@@ -60,8 +61,8 @@ export async function target(settings: Settings, scope: Awaited<ReturnType<typeo
     ])
     const { nextCursor, ...rest } = page
     complete(rest, 'run-list')
-    found ??= page.runs.find((r) => r.coordinator_handle && terminals.has(r.coordinator_handle) &&
-      (!settings.run || settings.run === r.id) && !r.objective?.startsWith('review:') && !REVIEW_SEAT.test(r.objective ?? ''))
+    found.push(...page.runs.filter((r) => r.coordinator_handle && terminals.has(r.coordinator_handle) &&
+      (!settings.run || settings.run === r.id) && !r.objective?.startsWith('review:') && !REVIEW_SEAT.test(r.objective ?? '')))
     if (nextCursor == null) break
     if (typeof nextCursor !== 'string' || !nextCursor.trim() || seen.has(nextCursor) || seen.size >= 99) {
       throw new Error('run-list ist unvollständig. Orca konnte keine weiteren Seiten laden.')
@@ -69,17 +70,16 @@ export async function target(settings: Settings, scope: Awaited<ReturnType<typeo
     seen.add(nextCursor)
     cursor = nextCursor
   } while (cursor)
-  if (!found) return null
-  return { run: found.id, env, objective: found.objective }
+  if (found.length > 1) throw new Error('Mehrere Koordinator-Runs passen zu diesem Projekt: ' + found.map((r) => r.id).join(', ') + '. Bitte nur einen behalten.')
+  const [one] = found
+  if (!one?.coordinator_handle) return null
+  return { run: one.id, env, objective: one.objective, created: one.created_at, terminal: one.coordinator_handle, workspace: terminals.get(one.coordinator_handle)! }
 }
 
 export async function runSettings(api: OrcaWorkerApi): Promise<Settings> {
   const all = await api.settings.get()
   return { run: String(all.specsRun ?? ''), environment: String(all.specsEnvironment ?? '') || 'local' }
 }
-
-const NEEDS = new Set(['waiting', 'blocked'])
-const LIVE = new Set([...NEEDS, 'working'])
 
 let orcaBin: string | undefined
 // Bare `orca` can be GNOME's screen reader: ask devkit which binary is Orca.
@@ -119,74 +119,122 @@ export async function projectScope() {
   return { active, members: members.filter((w) => w.status?.terminalCount !== 0) }
 }
 
-/** Live agents per workspace. The plugin host includes remote workspaces. */
-async function liveGroups() {
-  const scope = await projectScope()
-  const listed = await Promise.all(
-    scope.members.map(async (w) => {
-      const label = w.name || basename(w.path)
-      const occurrences = new Map<string, number>()
-      const byTitle = new Map<string, string[]>()
-      const agents = complete(await host.call('agents.list', { workspaceId: w.id }), 'agents.list').agents
-        .filter((a) => LIVE.has(a.state))
-        .map((a) => {
-          const task = named(a.task?.title)
-          const runtime = a.agent?.replace(/^./, (c) => c.toUpperCase()) || 'Agent'
-          const title = task && task !== label ? task : runtime
-          // Some agents have neither a terminal nor a session. Keep even identical rows addressable.
-          const identity = JSON.stringify([w.id, a.sessionId, a.terminalId, a.sessionId || a.terminalId ? null : a.stateStartedAt])
-          const count = (occurrences.get(identity) ?? 0) + 1
-          occurrences.set(identity, count)
-          const key = identity + ':' + count
-          const keys = byTitle.get(title) ?? []
-          keys.push(key)
-          byTitle.set(title, keys)
-          return { key, title, state: a.state as string, terminal: a.terminalId }
-        })
-      // Number only collisions, in native identity order before the owner-first split.
-      for (const keys of byTitle.values()) keys.sort()
-      for (const a of agents) {
-        const keys = byTitle.get(a.title)
-        if (keys && keys.length > 1) a.title += ' ' + (keys.indexOf(a.key) + 1)
-      }
-      return { workspaceId: w.id, label, agents }
-    })
-  )
-  // Every agent that needs the owner comes before any working one, still grouped by workspace.
-  const part = (needs: boolean) => listed.map((w) => ({ workspaceId: w.workspaceId, label: w.label, agents: w.agents.filter((a) => NEEDS.has(a.state) === needs) }))
-  const groups = [...part(true), ...part(false)].filter((group) => group.agents.length > 0)
-  return { groups, ...scope }
+type RawTask = { id: string; status: string; task_title?: string; spec?: string; created_at?: string; completed_at?: string | null }
+type RawGate = { id: string; taskId?: string; task_id?: string; status: string; question?: string; created_at?: string }
+type RawWorker = {
+  taskId: string; terminalState: string; agentTerminalHandle?: string | null
+  projection: { provider?: { id?: string; model?: string | null }; host?: { kind?: string; id?: string }; outcome?: string; attention?: { requiresAction?: boolean }; liveness?: { verdict?: string }; resource?: { state?: string } }
+  resource?: { worktreeId?: string }
+}
+type RawPr = { number: number; url: string; headRefName: string; isCrossRepository?: boolean; isDraft: boolean; reviewDecision?: string; autoMergeRequest?: unknown; statusCheckRollup?: { status?: string; state?: string; conclusion?: string }[] }
+const stamp = (s?: string | null) => (s ? Date.parse(s.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? '' : 'Z')) : null)
+const cap = (s: string) => s.replace(/^./, (c) => c.toUpperCase())
+const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
+
+/** Umsetzen · Review · CI · Merge from the open pull request of the worker's branch. */
+// shortcut: Review is only visible as a draft or a requested review decision; upgrade when workers report their review round.
+// fallow-ignore-next-line complexity
+function phase(pr: RawPr | undefined): Pick<BoardCard, 'phase' | 'detail'> {
+  if (!pr) return { phase: 0, detail: '' }
+  const checks = pr.statusCheckRollup ?? []
+  const passed = checks.filter((c) => PASSED.has(c.conclusion ?? c.state ?? '')).length
+  if (pr.isDraft || pr.reviewDecision === 'CHANGES_REQUESTED' || pr.reviewDecision === 'REVIEW_REQUIRED') return { phase: 1, detail: 'Review' }
+  if (passed < checks.length) return { phase: 2, detail: 'CI ' + passed + '/' + checks.length }
+  return { phase: 3, detail: pr.autoMergeRequest ? 'Auto-Merge an' : 'Merge' }
 }
 
-/** A failed workspace read leaves `groups` null with its `error`; project data stays hidden. */
-export async function readWork(api: OrcaWorkerApi): Promise<BoardWork> {
-  const live = await liveGroups().catch((e: Error) => e)
-  const failed = live instanceof Error
-  // Without the active workspace gh would list the worker's own repository; prs stays null instead.
-  let prs: BoardWork['prs'] = null
-  let prError: string | undefined
-  if (!failed && live.active && isLocal(live.active)) {
-    try {
-      const out = await run('gh', ['pr', 'list', '--state', 'open', '--limit', '8', '--json', 'number,title,url,isDraft'], { timeout: 15_000, cwd: live.active.path })
-      prs = (JSON.parse(out.stdout) as { number: number; title: string; url: string; isDraft: boolean }[]).map((p) => ({ number: p.number, title: p.title, url: p.url, draft: p.isDraft }))
-    } catch {
-      prError = 'Pull Requests konnten nicht geladen werden.'
-    }
+const PR_LIMIT = 200
+/** null: the pull requests could not be read, so no card may claim "no PR". */
+async function openPrs(path: string | undefined): Promise<RawPr[] | null> {
+  if (!path) return null
+  return best<RawPr[] | null>(null, async () => JSON.parse((await run('gh', ['pr', 'list', '--state', 'open', '--limit', String(PR_LIMIT), '--json', 'number,url,headRefName,isCrossRepository,isDraft,reviewDecision,autoMergeRequest,statusCheckRollup'], { timeout: 20_000, cwd: path })).stdout))
+}
+
+type Read = { workers: RawWorker[]; tasks: RawTask[]; gates: RawGate[]; prs: RawPr[] | null; members: { id: string; branch?: string | null }[] }
+
+/** One card for the newest dispatch of a task, or null when it is neither live, waiting for the owner nor finished. */
+// fallow-ignore-next-line complexity
+function cardOf(w: RawWorker, read: Read): BoardCard | null {
+  const task = read.tasks.find((t) => t.id === w.taskId)
+  const { projection: p } = w
+  const gate = read.gates.find((g) => g.status === 'pending' && (g.taskId ?? g.task_id) === w.taskId)
+  const needs = !!gate || (!!p.attention?.requiresAction && task?.status !== 'completed')
+  const working = p.outcome === 'in_progress' && w.terminalState !== 'released'
+  const done = p.outcome === 'succeeded' && task?.status === 'completed'
+  if (!needs && !working && !done) return null
+  const branch = read.members.find((m) => m.id === w.resource?.worktreeId)?.branch
+  const pr = read.prs?.find((x) => x.headRefName === branch && !x.isCrossRepository)
+  const local = (p.host?.kind ?? 'local') === 'local'
+  return {
+    key: w.taskId, gate: gate?.id ?? null, title: named(task?.task_title) || 'Aufgabe', host: local ? 'Lokal' : p.host?.id ?? 'Remote',
+    agent: cap(p.provider?.id ?? 'agent') + (p.provider?.model ? ' · ' + p.provider.model : ''),
+    state: needs ? 'needs' : working ? (p.liveness?.verdict === 'live' ? 'working' : 'idle') : 'done',
+    since: stamp(gate?.created_at ?? (done ? task?.completed_at : task?.created_at)),
+    question: gate ? gate.question ?? 'Entscheidung offen' : needs ? 'Worker braucht Aufmerksamkeit' : null,
+    ...phase(pr), ...(!pr && (!read.prs || read.prs.length >= PR_LIMIT) ? { detail: 'PR unbekannt' } : {}), terminal: local ? w.agentTerminalHandle ?? null : null, pr: pr ? { number: pr.number, url: pr.url } : null
   }
-  const coordinator = failed || !live.active ? null : await best<BoardWork['coordinator']>(null, async () => {
-    const latest = await target(await runSettings(api), live)
-    if (!latest) return null
-    const page = await orca<{ tasks: { status: string; title?: string; task_title?: string }[]; truncated?: boolean; hasMore?: boolean; nextCursor?: unknown }>(['orchestration', 'task-list', '--run', latest.run, ...latest.env])
-    const { tasks } = complete(page, 'task-list')
-    const done = tasks.filter((t) => t.status === 'completed').length
-    // A Run is named by its objective's first line. Without a usable one (empty or quoting ids) the first
-    // open Task names it, except a review seat's Task: that names the seat, not the Run.
-    const line = named((latest.objective ?? '').split('\n')[0].trim())
-    const open = tasks.find((t) => t.status !== 'completed' && !REVIEW_SEAT.test(t.title ?? t.task_title ?? ''))
-    const task = named(open?.title ?? open?.task_title)
-    return { title: line || task || 'Koordination', open: tasks.length - done, done }
-  })
-  return failed ? { groups: null, error: live.message, prs, coordinator } : { groups: live.groups, error: null, prs, prError, coordinator }
+}
+
+/** worker-list is newest first: the first dispatch of a task is its current one. */
+// A pending gate whose task has no dispatch row still needs the owner.
+// fallow-ignore-next-line complexity
+const gateCard = (g: RawGate, read: Read): BoardCard => {
+  const task = read.tasks.find((t) => t.id === (g.taskId ?? g.task_id))
+  return { key: g.taskId ?? g.task_id ?? g.id, gate: g.id, title: named(task?.task_title) || 'Aufgabe', host: 'Lokal', agent: '', state: 'needs', since: stamp(g.created_at), question: g.question ?? 'Entscheidung offen', phase: 0, detail: '', terminal: null, pr: null }
+}
+const cardsOf = (read: Read) => {
+  const cards = read.workers.filter((w, i) => read.workers.findIndex((x) => x.taskId === w.taskId) === i).flatMap((w) => cardOf(w, read) ?? [])
+  const lone = read.gates.filter((g) => g.status === 'pending' && !cards.some((c) => c.key === (g.taskId ?? g.task_id ?? g.id)))
+  return [...cards, ...lone.map((g) => gateCard(g, read))]
+}
+
+const mergedToday = (tasks: RawTask[]) => tasks.filter((t) => t.status === 'completed' && (stamp(t.completed_at) ?? 0) >= new Date().setHours(0, 0, 0, 0)).length
+
+const WORKER_PAGES = 5
+/** Every dispatch of the Run, newest first; a list still cut after the last page fails instead of passing as complete. */
+// fallow-ignore-next-line complexity
+async function allWorkers(id: string, env: string[]): Promise<RawWorker[]> {
+  const workers: RawWorker[] = []
+  let cursor: string | undefined
+  const seen = new Set<string>()
+  for (let page = 0; page < WORKER_PAGES; page++) {
+    const answer = await orca<{ workers: RawWorker[]; nextCursor?: string | null; truncated?: boolean; hasMore?: boolean }>(['orchestration', 'worker-list', '--run', id, '--include-remote', '--full', '--limit', '100', ...(cursor ? ['--cursor', cursor] : []), ...env])
+    workers.push(...answer.workers)
+    const next = answer.nextCursor
+    // Every page must be whole: a cut page is not read, and the list ends only on a page that reports nothing more.
+    if ((answer.truncated || answer.hasMore) && (next === undefined || next === null)) break
+    if (next === undefined || next === null) return workers
+    if (typeof next !== 'string' || !next.trim() || seen.has(next)) throw new Error('Die Worker-Liste ist unvollständig. Ungültiger Seitenzeiger.')
+    seen.add(next)
+    cursor = next
+  }
+  throw new Error('Der Run hat mehr als ' + WORKER_PAGES * 100 + ' Dispatches. Die Worker-Liste ist unvollständig.')
+}
+
+/** The coordinator Run of the active project with one card per live dispatch, on every host. launched: when the owner started a coordinator, per workspace. */
+// fallow-ignore-next-line complexity
+export async function readRun(api: OrcaWorkerApi, launched?: Map<string, number>): Promise<BoardRunView> {
+  const at = Date.now()
+  let workspaceId: string | null = null
+  try {
+    const scope = await projectScope()
+    workspaceId = scope.active?.id ?? null
+    if (!scope.active) return { workspaceId, at, run: null, error: null }
+    const found = await target(await runSettings(api), scope)
+    if (!found) return { workspaceId, at, run: { holder: null, starting: at - (launched?.get(projectKey(scope.active)) ?? 0) < 120_000, cards: [], merged: 0 }, error: null }
+    const { run: id, env } = found
+    const [workers, tasks, gates, prs] = await Promise.all([
+      allWorkers(id, env),
+      orca<{ tasks: RawTask[] }>(['orchestration', 'task-list', '--run', id, '--full', ...env]).then((p) => complete(p, 'task-list').tasks),
+      orca<{ gates: RawGate[] }>(['orchestration', 'gate-list', '--run', id, ...env]).then((p) => complete(p, 'gate-list').gates),
+      openPrs(isLocal(scope.active) ? scope.active.path : undefined)
+    ])
+    const agent = await best(undefined, async () => (await api.host.call('agents.list', { workspaceId: found.workspace.id })).agents.find((a) => a.terminalId === found.terminal))
+    const holder = { run: id, host: isLocal(found.workspace) ? 'Lokal' : found.workspace.hostId ?? 'Remote', agent: cap(agent?.agent ?? 'claude'), since: stamp(found.created), terminal: found.terminal }
+    return { workspaceId, at, error: null, run: { holder, starting: false, cards: cardsOf({ workers, tasks, gates, prs, members: scope.members }), merged: mergedToday(tasks) }, ...(!prs ? { note: 'Pull-Request-Daten fehlen (gh): Phasen können fehlen.' } : prs.length >= PR_LIMIT ? { note: 'Es gibt mehr als ' + PR_LIMIT + ' offene Pull Requests: Phasen können fehlen.' } : {}) }
+  } catch (e) {
+    return { workspaceId, at, run: null, error: e instanceof Error ? e.message : String(e) }
+  }
 }
 
 export async function openTerminal(terminalId: string): Promise<{ ok: boolean; message: string }> {

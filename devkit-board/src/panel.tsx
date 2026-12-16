@@ -1,42 +1,32 @@
-// The devkit Board: status, current work, project and settings, as Orca's own section cards. Orca draws it with its own font and
+// The devkit Board: the coordinator Run, Specs, Issues and Setup as Orca's own components. Orca draws it with its own font and
 // theme tokens; there is no CSS of ours. Patterns: orca-community-plugins (MIT), commit 4bbd05a6be.
 import {
-  atom, Badge, Box, Button, Callout, Card, Heading, Progress, Row, host, IconButton, Image, Input, List, ListItem, on, plugin, read, Select, set,
+  atom, Badge, Box, Button, Callout, Collapsible, EmptyState, Grid, Heading, Row, host, IconButton, Input, List, ListItem, on, plugin, read, Select, set,
   Skeleton, Spinner, Stack, Switch, Tab, Tabs, Text, type IconName, type OrcaNode, type PanelContext, type Press, type Tone
 } from 'orca'
-import { ListGroup, resetGroups, Section } from './section'
-import { Decisions, Specs, confirmingStart, matchingSpecs, noWorkspace, setupSpecs, load as loadSpecs, resetSpecs } from './specs'
-import type { BoardProject, BoardSettings, BoardStatus, BoardWork, BoardModelChoice, ModelCatalog, ModelChoice, ModelOverride, ModelTier, WorkAgent } from './protocol'
+import { Issues, loadIssues, resetIssues } from './issues'
+import { resetGroups, Section } from './section'
+import { Decisions, Specs, matchingSpecs, noWorkspace, setupSpecs, load as loadSpecs, resetSpecs } from './specs'
+import type { BoardCard, BoardProject, BoardRun, BoardRunView, BoardSettings, BoardStatus, BoardModelChoice, ModelCatalog, ModelChoice, ModelOverride, ModelTier, Snapshot } from './protocol'
 
-// Each atom keeps its last good answer; a failed reload shows a Callout above it.
+// Each atom keeps its last good answer; a failed reload shows a Callout above it and never clears it.
 const status = atom<BoardStatus | null>(null)
 const statusError = atom<string | null>(null)
 const catalog = atom<ModelCatalog | null>(null)
-const work = atom<BoardWork | null>(null)
-const workError = atom<string | null>(null)
+/** The last good Run view per workspace, written by the worker: the first paint of the next open. */
+const snapshots = atom<Record<string, Snapshot>>('snapshot', {}, { persist: 'storage' })
+const runView = atom<BoardRunView | null>(null)
+const runError = atom<string | null>(null)
+const starting = atom(false)
+const workspace = atom<string | null>(null)
 const projectInfo = atom<BoardProject | null>(null)
 const projectError = atom<string | null>(null)
-const tab = atom('board')
-// based_on: 0xnicholasy/orca-agent-board@26921d5cbf05d8a5262ed48ae74fc99282efe7f8
+const tab = atom('tab', 'overview', { persist: 'plugin' })
 const query = atom('')
-const category = atom('all')
-const grouping = atom('flat')
-const filtersOpen = atom(false)
-const current = atom<string | null>(null)
-let focusedTerminals = new Set<string>()
-let opening = 0
-
-function resetFilters() {
-  set(query, '')
-  set(category, 'all')
-  set(grouping, 'flat')
-  set(filtersOpen, false)
-}
+let generation = 0
 const settings = atom<BoardSettings | null>(null)
 /** The CLI's error line under each settings row that refused a write, by setting name. */
 const rowErrors = atom<Record<string, string>>({})
-let generation = 0
-let workspace: string | null | undefined
 const saving = atom<{ name: string; value: string } | null>(null)
 const busy = atom<string | null>(null)
 const note = atom<string | null>(null)
@@ -47,7 +37,7 @@ const text = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 // Each section loads alone. Reads can overlap: an answer older than the one shown (an error counts)
 // is dropped, so a slow read never wins late and a newer one never discards an earlier answer.
-const seq = { status: [0, 0], work: [0, 0], project: [0, 0], settings: [0, 0], catalog: [0, 0] }
+const seq = { status: [0, 0], project: [0, 0], settings: [0, 0], catalog: [0, 0] }
 const latest = (kind: keyof typeof seq) => {
   const n = ++seq[kind][0]
   return <A extends unknown[]>(apply: (...args: A) => void) => (...args: A) => {
@@ -71,14 +61,24 @@ function openModels(workspaceId?: string | null) {
     fresh((e: unknown) => set(catalog, { choices: [], error: text(e) }))
   )
 }
-const loadWork = () => {
-  const fresh = latest('work')
-  return plugin.request('board.work').then(
-    // A failed workspace read keeps the last agents and PRs beside the fresh Run; a read that
-    // names no active workspace has no repository, so it shows no PRs.
-    fresh((w: BoardWork) => (set(work, { ...w, groups: w.groups ?? read(work)?.groups ?? null, prs: w.prs ?? (w.groups === null ? read(work)?.prs ?? null : null) }), set(workError, w.error))),
-    fresh((e: unknown) => set(workError, text(e)))
-  )
+/** A view older than the one shown is dropped; one that failed keeps the data and names its error. */
+// fallow-ignore-next-line complexity
+let emptied = false
+// fallow-ignore-next-line complexity
+function applyRun(v: BoardRunView) {
+  // A read that started in another workspace never paints this one.
+  const current = read(workspace)
+  // After the last workspace closed nothing paints: a late read belongs to the one that left.
+  if (v.workspaceId && (emptied || (current && v.workspaceId !== current))) return
+  const shown = read(runView)
+  if (v.error) return void set(runError, v.error)
+  if (shown && shown.workspaceId === v.workspaceId && v.at < shown.at) return
+  set(runView, v)
+  set(runError, null)
+}
+const loadRun = () => {
+  const origin = generation
+  return plugin.request('board.run').then((v) => origin === generation && applyRun(v), (e: unknown) => origin === generation && set(runError, text(e)))
 }
 const loadSettings = () => {
   const fresh = latest('settings')
@@ -97,7 +97,7 @@ function refreshAfterWrite() {
 const loadRest = () => {
   const freshProject = latest('project')
   return Promise.allSettled([
-    loadWork(),
+    loadRun(),
     loadSettings(),
     plugin.request('board.project').then(freshProject((p: BoardProject) => (set(projectInfo, p), set(projectError, null))), freshProject((e: unknown) => set(projectError, text(e))))
   ])
@@ -105,6 +105,7 @@ const loadRest = () => {
 
 async function load(): Promise<void> {
   void loadRest()
+  if (read(tab) === 'issues') void loadIssues()
   await loadStatus()
 }
 
@@ -127,12 +128,12 @@ async function update(id: string, action: () => Promise<{ ok: boolean; message: 
 }
 
 /** Writes one setting; a refusal keeps the old value and shows the CLI's error line under its row. */
-async function change(name: string, value: string, binding?: { workspaceId: string | null; endpoint: string }): Promise<void> {
+async function change(name: string, value: string): Promise<void> {
   if (read(busy)) return
   const origin = generation
   set(busy, name)
   set(saving, { name, value })
-  const answer = await plugin.request('board.setting', { name, value, ...(binding ?? (name === 'auto-push' ? { workspaceId: read(settings)?.workspaceId ?? null } : {})) }).catch((e) => ({ ok: false, message: text(e), value: '' }))
+  const answer = await plugin.request('board.setting', { name, value, ...(name === 'auto-push' ? { workspaceId: read(settings)?.workspaceId ?? null } : {}) }).catch((e) => ({ ok: false, message: text(e), value: '' }))
   if (origin !== generation) {
     set(saving, null)
     set(busy, null)
@@ -143,8 +144,7 @@ async function change(name: string, value: string, binding?: { workspaceId: stri
   // A good write clears the row's error, a read error included; a refusal is remembered until the next write.
   if (answer.ok && s) {
     refreshAfterWrite()
-    const openCode = binding && s.openCode ? { ...s.openCode, stored: answer.value === 'on' ? binding.endpoint : null } : s.openCode
-    set(settings, { ...s, openCode, values: { ...s.values, [name]: answer.value }, errors: { ...s.errors, [name]: '' } })
+    set(settings, { ...s, values: { ...s.values, [name]: answer.value }, errors: { ...s.errors, [name]: '' } })
   }
   set(rowErrors, answer.ok ? Object.fromEntries(Object.entries(read(rowErrors)).filter(([k]) => k !== name)) : { ...read(rowErrors), [name]: answer.message })
   set(saving, null)
@@ -176,56 +176,69 @@ const save = (input: ModelOverride) => {
   return update(input.tier, () => plugin.request('board.model', { ...input, ...(workspaceId ? { workspaceId } : {}) }))
 }
 const open = async (terminal: string) => {
-  const request = ++opening
   const origin = generation
   const answer = await plugin.request('board.open', { terminal }).catch((e) => ({ ok: false, message: text(e) }))
-  if (request !== opening) return
-  // terminal.focus can switch workspace before its reply. Orca reports workspace membership, not continuous pane focus.
-  if (answer.ok && (origin === generation || focusedTerminals.has(terminal))) set(current, terminal)
   if (origin === generation) set(note, answer.ok ? null : answer.message)
+}
+
+/** One press, one launch: the worker holds the same lock, and the button stays off until the Run shows the coordinator. */
+// fallow-ignore-next-line complexity
+async function startCoordinator() {
+  const workspaceId = read(runView)?.workspaceId
+  if (!workspaceId || read(starting)) return
+  const origin = generation
+  set(starting, true)
+  const answer = await plugin.request('board.coordinator', { workspaceId }).catch((e) => ({ ok: false, message: text(e) }))
+  if (origin === generation) set(note, answer.ok ? null : answer.message)
+  await loadRun()
+  set(starting, false)
 }
 
 // A cancelled consent prompt is the person's choice; only a failed open is reported.
 const browse = async (url: string) => {
   const origin = generation
   const answer = await host.call('shell.openExternal', { url }).catch((e) => ({ opened: false, reason: text(e) }))
-  if (origin === generation) set(note, answer.opened || answer.reason === 'cancelled' ? null : 'Der Pull Request ließ sich nicht öffnen: ' + (answer.reason ?? 'unbekannt'))
+  if (origin === generation) set(note, answer.opened || answer.reason === 'cancelled' ? null : 'Die Seite ließ sich nicht öffnen: ' + (answer.reason ?? 'unbekannt'))
 }
 
 export function setup(ctx: PanelContext): void {
-  workspace = undefined
+  let known: string | null | undefined
+  emptied = false
+  let event = false
+  // The first context read never overrides a workspace event that arrived meanwhile.
+  void host.call('workspace.readContext').then((context) => !event && set(workspace, context?.workspaceId ?? null), () => undefined)
   ctx.subscriptions.push(on('workspace.changed', ({ context }) => {
+    event = true
+    emptied = !context?.workspaceId
+    set(workspace, context?.workspaceId ?? null)
     const next = context?.workspaceId ?? context?.displayName ?? null
-    const changed = workspace !== next
-    workspace = next
-    focusedTerminals = new Set(context?.terminals.map((t) => t.id))
-    if (!focusedTerminals.has(read(current) ?? '')) set(current, null)
+    const changed = known !== next
+    known = next
     if (!changed) return
-    resetFilters()
     generation++
-    // Old workspace responses must not repaint controls while the new reads are pending.
+    // Old workspace responses must not repaint controls while the new reads are pending. The last answers stay on screen:
+    // the Run falls back to the snapshot of the new workspace, the rest is replaced when its read lands.
     for (const pair of Object.values(seq)) pair[1] = pair[0]
-    set(settings, null)
     set(catalog, null)
-    set(projectInfo, null)
-    set(status, null)
-    set(statusError, null)
-    set(work, null)
-    set(workError, null)
-    set(projectError, null)
+    set(runView, null)
+    set(runError, null)
     set(note, null)
     set(rowErrors, {})
     set(saving, null)
     set(page, 'board')
+    set(query, '')
     resetGroups()
     resetSpecs()
+    resetIssues()
     void load()
   }))
   setupSpecs(ctx)
   void load()
-  // Agent changes arrive as events; the slow poll covers what has none (devkit status, PRs, the Run).
-  const timer = setInterval(() => ctx.visible && read(ctx.visible) && void load(), 5 * 60_000)
-  ctx.subscriptions.push(plugin.on('board.agents', () => void loadWork()), { dispose: () => clearInterval(timer) })
+  // Agent events reach the worker, which posts the new view; remote workers have none, so the Run is read while the panel is visible.
+  const watch = (run: () => void, ms: number) => setInterval(() => ctx.visible && read(ctx.visible) && run(), ms)
+  const run = watch(() => void loadRun(), 30_000)
+  const slow = watch(() => void load(), 5 * 60_000)
+  ctx.subscriptions.push(plugin.on('board.run', applyRun), { dispose: () => (clearInterval(run), clearInterval(slow)) })
 }
 const TASKS = ['explore', 'implement', 'architecture', 'review']
 const title = (word: string) => word[0].toUpperCase() + word.slice(1)
@@ -318,154 +331,176 @@ function StatusSection({ s, failed, working }: { s: BoardStatus | null; failed: 
   )
 }
 
-const STATE_TONE: Record<string, Tone> = { blocked: 'danger', waiting: 'warning', working: 'accent', done: 'success', completed: 'success' }
-/** Orca's agent states as short words, so a value fits its row whole. */
-const STATE: Record<string, string> = { working: 'läuft', waiting: 'wartet', blocked: 'blockiert', done: 'fertig', completed: 'fertig' }
+const PHASES = ['Umsetzen', 'Review', 'CI', 'Merge']
 
-function AgentRow({ agent, label }: { agent: WorkAgent; label: string }) {
-  const { terminal, title, state } = agent
-  return (
-    <ListItem icon="agent" current={!!terminal && read(current) === terminal} onPress={terminal ? () => void open(terminal) : undefined}>
-      <Stack gap="none">
-        <Text size="sm" weight="medium" truncate>{title || label || 'Agent'}</Text>
-        <Row gap="sm" align="center">
-          <Box shrink={false}><Text size="xs" tone={STATE_TONE[state] ?? 'neutral'}>{'● ' + (STATE[state] ?? state)}</Text></Box>
-          {title && label && label !== title ? <Box grow minWidth={0}><Text size="xs" muted truncate>{label}</Text></Box> : null}
-        </Row>
-      </Stack>
-    </ListItem>
-  )
+/** "12 Min.", "2 h 14 Min.": how long a card has been in its state. */
+function since(at: number): string {
+  const min = Math.max(0, Math.floor((Date.now() - at) / 60_000))
+  return min < 60 ? min + ' Min.' : Math.floor(min / 60) + ' h' + (min % 60 ? ' ' + (min % 60) + ' Min.' : '')
 }
 
-const categories = [
-  { value: 'all', label: 'Alles' }, { value: 'specs', label: 'Specs' },
-  { value: 'agents', label: 'Agenten' }, { value: 'prs', label: 'Pull Requests' }
-]
-const modes = [
-  { value: 'flat', label: 'Eine Liste' }, { value: 'status', label: 'Status' }, { value: 'workspace', label: 'Workspace' }
-]
-
-function Filters() {
-  const active = read(category) !== 'all' || read(grouping) !== 'flat'
-  return (
-    <Stack gap="sm">
-      <Box direction="row" gap="xs" align="center">
-        <Box grow minWidth={0}>
-          <Input label="Board durchsuchen" labelHidden type="search" placeholder="Board durchsuchen" value={read(query)}
-            onChange={(value) => set(query, value)} />
-        </Box>
-        <IconButton icon="filter" label="Filter und Gruppierung" variant="ghost" tone={active ? 'accent' : 'neutral'}
-          onPress={() => set(filtersOpen, !read(filtersOpen))} />
-        {active || read(query) ? <IconButton icon="close" label="Filter zurücksetzen" variant="ghost" onPress={resetFilters} /> : null}
-      </Box>
-      {read(filtersOpen) ? (
-        <Stack gap="sm">
-          <Select label="Anzeigen" value={read(category)} options={categories} onChange={(value) => set(category, value)} />
-          {['agents', 'all'].includes(read(category)) ? (
-            <Select label="Agenten gruppieren" value={read(grouping)} options={modes} onChange={(value) => set(grouping, value)} />
-          ) : null}
-        </Stack>
-      ) : null}
-    </Stack>
-  )
+/** The last Run this workspace showed, or the one the worker just read. */
+// fallow-ignore-next-line complexity
+function shownRun(): { run: BoardRun | null; at: number | null; stale: boolean } {
+  const view = read(runView)
+  if (view) return { run: view.run, at: view.at, stale: false }
+  const all = read(snapshots)
+  const id = read(workspace)
+  // No snapshot is shown before the workspace is known: it could belong to another project.
+  const snap = id === null ? undefined : all?.[id]
+  return snap?.v === 1 ? { run: snap.run, at: snap.at, stale: true } : { run: null, at: null, stale: true }
 }
 
-function matchingWork(data: BoardWork | null, term: string, kind: string) {
-  if (!data || (!term && kind === 'all')) return data
-  const groups = kind === 'prs' ? [] : (data.groups ?? []).map((g) => ({
-    ...g, agents: g.agents.filter((a) => [g.label, a.title, STATE[a.state]].join(' ').toLowerCase().includes(term))
-  })).filter((g) => g.agents.length)
-  const prs = kind === 'agents' ? [] : (data.prs ?? []).filter((pr) =>
-    ['#' + pr.number, pr.title, pr.draft ? 'Entwurf' : 'Offen'].join(' ').toLowerCase().includes(term))
-  return { ...data, groups, prs, prError: kind === 'agents' ? undefined : data.prError }
-}
-
-function BoardResults() {
-  if (noWorkspace()) return <Specs rows={[]} searching={false} />
-  const term = read(query).trim().toLowerCase()
-  const kind = read(category)
-  const filtered = !!term || kind !== 'all'
-  const rows = kind === 'all' || kind === 'specs' ? matchingSpecs(term) : []
-  const w = kind === 'specs' ? null : matchingWork(read(work), term, kind)
-  const empty = filtered && !rows.length && !w?.groups?.length && !w?.prs?.length
-  return (
-    <Stack gap="md">
-      <Filters />
-      {empty ? <Text size="sm" muted>Keine Treffer im Board.</Text> : null}
-      <Specs rows={rows.filter((r) => r.group !== 'needs')} searching={!!term} />
-      {kind !== 'specs' ? <Work w={w} filtered={filtered} /> : null}
-    </Stack>
-  )
-}
-
-function Work({ w, filtered }: { w: BoardWork | null; filtered: boolean }) {
-  const failed = read(workError)
-  const run = filtered || confirmingStart() ? null : w?.coordinator
-  return (
-    <Stack gap="lg">
-      {failed ? <Callout tone={w ? 'warning' : 'danger'}>Orca konnte nicht gelesen werden: {failed}</Callout> : null}
-      {!w && !failed ? <Skeleton lines={3} label="Aktuelle Arbeit wird gelesen" /> : null}
-      {run ? (
-        <Card>
-          <Text size="sm" weight="medium">{run.title}</Text>
-          {run.open + run.done > 0 ? <Progress label={run.open + ' offen · ' + run.done + ' erledigt'} value={Math.round(100 * run.done / (run.open + run.done))} /> : <Text size="xs" muted>Noch keine Aufgaben</Text>}
-        </Card>
-      ) : null}
-      {w ? <Activity data={w} failed={!!failed || filtered} /> : null}
-    </Stack>
-  )
-}
-
-type AgentGroup = NonNullable<BoardWork['groups']>[number]
-
-function groupHeading(mode: string, group: AgentGroup, agent: WorkAgent) {
-  if (mode === 'workspace') return { key: group.workspaceId ?? group.label, heading: group.label }
-  if (mode === 'status') return { key: agent.state, heading: title(STATE[agent.state] ?? agent.state) }
-  return { key: 'agents', heading: 'Aktuelle Arbeit' }
-}
-
-function AgentGroups({ groups }: { groups: AgentGroup[] }) {
-  const mode = read(grouping)
-  const prefix = read(query).trim() ? 'search:' : ''
-  const buckets = new Map<string, { title: string; rows: { agent: WorkAgent; label: string }[] }>()
-  for (const group of groups) {
-    for (const agent of group.agents) {
-      const { key, heading } = groupHeading(mode, group, agent)
-      const bucket = buckets.get(key) ?? { title: heading, rows: [] }
-      bucket.rows.push({ agent, label: mode === 'workspace' ? '' : group.label })
-      buckets.set(key, bucket)
-    }
-  }
+function Phases({ card }: { card: BoardCard }) {
+  const active: Tone = card.state === 'needs' ? 'warning' : 'accent'
   return (
     <Stack gap="xs">
-      {Array.from(buckets, ([key, { title, rows }]) => (
-        <ListGroup key={key} id={prefix + mode + ':' + key} title={title} count={rows.length} renderRows={(limit) =>
-          rows.slice(0, limit).map(({ agent, label }, index) =>
-            <AgentRow key={agent.key ?? index} agent={agent} label={label} />)
-        } />
-      ))}
+      <Grid columns={4} gap="xs">
+        {PHASES.map((name, i) => <Box key={name} height={4} radius="full" {...(i > card.phase ? { background: 'muted' } : { background: i < card.phase ? 'success' : active, border: i < card.phase ? 'success' : active })} />)}
+      </Grid>
+      <Grid columns={4} gap="xs">
+        {PHASES.map((name, i) => <Text key={name} size="xs" muted={i !== card.phase} weight={i === card.phase ? 'semibold' : 'regular'}>{i === card.phase && card.detail ? card.detail : name}</Text>)}
+      </Grid>
     </Stack>
   )
 }
 
-function Activity({ data, failed }: { data: BoardWork; failed: boolean }) {
-  const groups = data.groups ?? []
-  const prs = data.prs ?? []
-  const idle = !failed && !prs.length && !data.coordinator && !data.prError
+const STATE_WORD: Record<BoardCard['state'], string> = { needs: 'wartet seit ', working: 'arbeitet seit ', idle: 'ruht seit ', done: 'fertig vor ' }
+
+// fallow-ignore-next-line complexity
+function WorkerCard({ card }: { card: BoardCard }) {
+  const needs = card.state === 'needs'
   return (
-    <Stack gap="sm">
-      {groups.length ? <AgentGroups groups={groups} /> : idle ? <List label="Aktuelle Arbeit"><ListItem icon="agent" title="Nichts läuft" /></List> : null}
-      {data.prError ? <Callout tone="warning">{data.prError}</Callout> : null}
-      {prs.length ? (
-        <ListGroup id={read(query).trim() ? 'search:prs' : 'prs'} title="Pull Requests" count={prs.length} renderRows={(limit) =>
-          prs.slice(0, limit).map((pr) => (
-            <ListItem key={pr.number} icon="branch" onPress={() => void browse(pr.url)}>
-              <Text size="sm">{'#' + pr.number + ' ' + pr.title}</Text>
-              {pr.draft ? <Badge>Entwurf</Badge> : null}
-            </ListItem>
-          ))
-        } />
+    <Box border={needs ? 'warning' : true} radius="lg" background="card" padding="sm">
+      <Stack gap="sm">
+        <Box direction="row" align="start" justify="between" gap="sm">
+          <Box grow minWidth={0}><Text weight="semibold" truncate>{card.title}</Text></Box>
+          <Badge>{card.host}</Badge>
+        </Box>
+        <Text size="xs" muted>{card.agent + (card.since ? ' · ' + STATE_WORD[card.state] + since(card.since) : '')}</Text>
+        {card.question ? <Callout tone="warning"><Text size="sm">{card.question}</Text></Callout> : null}
+        <Phases card={card} />
+        {card.terminal || card.pr ? (
+          <Row gap="xs" wrap>
+            {card.terminal ? <Button size="xs" variant="outline" icon="terminal" onPress={() => void open(card.terminal ?? '')}>Terminal</Button> : null}
+            {card.pr ? <Button size="xs" variant="outline" icon="branch" onPress={() => void browse(card.pr?.url ?? '')}>{'PR #' + card.pr.number}</Button> : null}
+          </Row>
+        ) : null}
+      </Stack>
+    </Box>
+  )
+}
+
+function Counters({ cards, merged, stale }: { cards: BoardCard[]; merged: number; stale: boolean }) {
+  const count = (f: (c: BoardCard) => boolean) => cards.filter(f).length
+  const tiles: [number, string, Tone][] = [
+    [count((c) => c.state === 'working'), 'arbeiten', 'accent'], [count((c) => c.state === 'needs'), 'braucht dich', 'warning'],
+    [count((c) => c.state !== 'done' && c.phase === 1), 'im Review', 'neutral'], [merged, 'gemergt', 'success']
+  ]
+  return (
+    <Grid columns={4} gap="xs">
+      {tiles.map(([n, label, tone]) => (
+        <Box key={label} background="muted" radius="md" padding="xs">
+          <Text weight="semibold" tone={stale ? undefined : tone} muted={stale}>{String(n)}</Text>
+          <Text size="xs" muted>{label}</Text>
+        </Box>
+      ))}
+    </Grid>
+  )
+}
+
+// fallow-ignore-next-line complexity
+function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: boolean; risk: string | null }) {
+  const holder = run?.holder
+  const pending = read(starting) || !!run?.starting
+  const projectName = read(projectInfo)?.project || read(projectInfo)?.name
+  return (
+    <Box border radius="lg" background="card" padding="sm">
+      <Stack gap="sm">
+        {holder ? (
+          <Box direction="row" align="center" justify="between" gap="sm">
+            <Stack gap="none">
+              <Row gap="xs" align="center"><Text tone="success">●</Text><Text weight="semibold">Coordinator läuft</Text></Row>
+              <Text size="xs" muted>{[holder.host, holder.agent, holder.since ? 'seit ' + since(holder.since) : ''].filter(Boolean).join(' · ')}</Text>
+            </Stack>
+            {holder.terminal ? <Button size="sm" variant="outline" icon="terminal" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button> : null}
+          </Box>
+        ) : (
+          <Stack gap="sm">
+            <Text weight="semibold">{pending ? 'Coordinator startet …' : 'Kein Coordinator aktiv'}</Text>
+            {risk ? <Callout tone="warning" title="Risiko"><Text size="sm">{risk}</Text></Callout> : (
+              <Stack gap="sm">
+                <Text size="sm" muted>{(projectName ? 'Für ' + projectName : 'Für dieses Projekt') + ' läuft gerade kein Coordinator. Er arbeitet die bereiten Specs und Issues ab und startet die Worker.'}</Text>
+                <Box direction="row" align="center" gap="sm">
+                  <Button tone="accent" variant="solid" icon="play" disabled={pending || stale || !read(runView)?.workspaceId} onPress={() => void startCoordinator()}>Coordinator starten</Button>
+                  {pending ? <Spinner label="Coordinator startet" /> : null}
+                </Box>
+                <Text size="xs" muted>Startet einen neuen Tab mit /coordinate und dem Modell aus den devkit-Einstellungen.</Text>
+              </Stack>
+            )}
+          </Stack>
+        )}
+        {run ? <Counters cards={run.cards} merged={run.merged} stale={stale} /> : null}
+      </Stack>
+    </Box>
+  )
+}
+
+/** Cards that need the owner are pinned first; finished or idle work folds into one-line rows. */
+// fallow-ignore-next-line complexity
+function Overview() {
+  const { run, stale } = shownRun()
+  const view = read(runView)
+  const error = read(runError)
+  if (noWorkspace() || (view && !view.workspaceId)) return <EmptyState icon="folder" title="Arbeitsbereich öffnen" description="Hier erscheinen der Coordinator und die Worker deines Projekts." />
+  const cards = run?.cards ?? []
+  const group = (title: string, state: BoardCard['state']) => {
+    const rows = cards.filter((c) => c.state === state)
+    return rows.length ? (
+      <Stack key={state} gap="sm">
+        <Text size="xs" muted weight="medium">{title + ' · ' + rows.length}</Text>
+        {rows.map((card) => <WorkerCard key={card.key} card={card} />)}
+      </Stack>
+    ) : null
+  }
+  const risk = error?.startsWith('Mehrere Koordinator-Runs') ? error : null
+  const quiet = cards.filter((c) => c.state === 'done' || c.state === 'idle')
+  return (
+    <Stack gap="md">
+      {view?.note ? <Text size="xs" tone="warning">{view.note}</Text> : null}
+      {error && !risk ? <Callout tone={run ? 'warning' : 'danger'} title="Orca konnte nicht gelesen werden"><Text size="sm">{error}</Text></Callout> : null}
+      {!run && !error ? (
+        <Stack gap="md">
+          <Skeleton shape="block" lines={5} label="Coordinator wird gelesen" />
+          <Skeleton shape="block" lines={5} label="Worker werden gelesen" />
+        </Stack>
       ) : null}
+      {run || error ? <CoordinatorCard run={run} stale={stale || !!error} risk={risk} /> : null}
+      {run && !cards.length ? <EmptyState icon="agent" title="Keine Worker im Run" /> : null}
+      {group('Braucht dich', 'needs')}
+      {group('Arbeiten', 'working')}
+      {quiet.length ? (
+        <Collapsible title={'Fertig oder ruhig · ' + quiet.length}>
+          <List label="Fertig oder ruhig">
+            {quiet.map((c) => <ListItem key={c.key} title={c.title} description={c.since ? STATE_WORD[c.state] + since(c.since) : c.agent} />)}
+          </List>
+        </Collapsible>
+      ) : null}
+    </Stack>
+  )
+}
+
+function SpecsTab() {
+  const term = read(query).trim().toLowerCase()
+  const rows = matchingSpecs(term)
+  return (
+    <Stack gap="md">
+      <Decisions />
+      {noWorkspace() ? null : (
+        <Input label="Specs durchsuchen" labelHidden type="search" placeholder="Specs durchsuchen" value={read(query)} onChange={(value) => set(query, value)} />
+      )}
+      {term && !rows.length ? <Text size="sm" muted>Keine Treffer in den Specs.</Text> : null}
+      <Specs rows={rows.filter((r) => r.group !== 'needs')} searching={!!term} />
     </Stack>
   )
 }
@@ -626,26 +661,7 @@ function settingsControls(working: string | null) {
       {feedback(name)}
     </Box>
   )
-  const openCodeConsent = () => <OpenCodeConsent cfg={cfg} value={values['opencode2-consent']} working={working} feedback={feedback('opencode2-consent')} />
-  return { cfg, errors, values, dropdown, toggle, openCodeConsent }
-}
-
-function OpenCodeConsent({ cfg, value, working, feedback }: { cfg: BoardSettings | null; value?: string; working: string | null; feedback: OrcaNode }) {
-  const openCode = cfg?.openCode
-  if (!openCode) return null
-  const name = 'opencode2-consent'
-  const label = 'OpenCode 2 für diesen Workspace vormerken'
-  const binding = { workspaceId: cfg?.workspaceId ?? null, endpoint: openCode.endpoint }
-  const stale = openCode.stored && openCode.stored !== openCode.endpoint
-  return (
-    <Box padding="sm" gap="sm">
-      {value === undefined ? <Text size="sm">{label}</Text> : <Switch label={label} checked={value === 'on'} disabled={working !== null} onChange={(on) => void change(name, on ? 'on' : 'off', binding)} />}
-      <Text size="xs" muted>{`Modell: ${openCode.endpoint}. ${openCode.unavailable ?? 'In Orcas Modellliste verfügbar.'} Startet keine Worker.`}</Text>
-      {stale ? <Text size="xs" muted>{`Bisher gespeichert: ${openCode.stored}. Erneute Zustimmung nötig.`}</Text> : null}
-      {stale ? <Button size="xs" variant="outline" disabled={working !== null} onPress={() => void change(name, 'off', binding)}>Vormerkung löschen</Button> : null}
-      {feedback}
-    </Box>
-  )
+  return { cfg, errors, values, dropdown, toggle }
 }
 
 function modelSummary(s: BoardStatus) {
@@ -657,7 +673,7 @@ function modelSummary(s: BoardStatus) {
 
 /** Settings rows use the Board overlay and read each saved value back. */
 function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
-  const { cfg, errors, values, dropdown, toggle, openCodeConsent } = settingsControls(working)
+  const { cfg, errors, values, dropdown, toggle } = settingsControls(working)
   const ready = cfg && !cfg.error
   const state = !s.enabled ? 'devkit ist aus' : s.stagedVersion ? 'Update bereit' : s.items.some((i) => i.id === 'update') ? 'Update fällig' : 'Aktuell'
   const update = s.items.find((i) => i.id === 'update' && i.runnable)
@@ -669,10 +685,9 @@ function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
       <Section title="Agenten und Modelle">
         <Item icon="bot" title="Modelle pro Aufgabe" help={modelSummary(s)} go onPress={() => openModels(s.workspaceId)} />
         {ready ? toggle('code-mode', 'Claude Code Mode (neue Orca-Terminals)') : null}
-        {openCodeConsent()}
       </Section>
       {ready ? (
-        <Section title="Legacy-Einstellungen">
+        <Section title="Arbeitsweise">
           <Text size="xs" muted>Gespeicherte Einstellungen gelten nur im Board.</Text>
           {dropdown('codex', 'Codex', AUTO3)}
           {dropdown('pi', 'Pi', AUTO3)}
@@ -744,13 +759,16 @@ function Header({ s, working }: { s: BoardStatus | null; working: string | null 
   return (
     <Box paddingX="xs" direction="row" align="center" justify="between">
       <Box direction="row" align="center" gap="sm" minWidth={0} shrink>
-        <Image src="assets/mark.png" alt="ONEDOT" size="xs" rounded />
+        {/* Drawn, not an Image: Orca replays (orca plugin shot --scenario) show images as placeholders. */}
+        <Box width={28} height={28} radius="md" background="accent" border="accent" align="center" justify="center" shrink={false}>
+          <Text weight="semibold" tone="accent">{'>.'}</Text>
+        </Box>
         <Box gap="none" minWidth={0} shrink>
           <Heading level={2}>devkit</Heading>
-          {project || s ? <Text size="xs" muted truncate>{project || short(s?.version ?? '')}</Text> : null}
+          {project || s ? <Text size="xs" muted truncate>{[project, s && short(s.version)].filter(Boolean).join(' · ')}</Text> : null}
         </Box>
       </Box>
-      <IconButton icon="refresh" label="Aktualisieren" tooltip="Board und Specs aktualisieren" variant="ghost" disabled={working !== null} onPress={() => { void load(); void loadSpecs() }} />
+      <IconButton icon="refresh" label="Aktualisieren" tooltip="Board aktualisieren" variant="ghost" disabled={working !== null} onPress={() => { void load(); void loadSpecs(); void loadIssues() }} />
     </Box>
   )
 }
@@ -776,18 +794,18 @@ export default function Panel() {
       {failure ? <Callout tone="danger">{failure}</Callout> : null}
       <Tabs label="devkit" value={read(tab)} onChange={(value) => {
         set(tab, value)
-        if (value === 'settings') void loadSettings()
+        if (value === 'setup') void loadSettings()
+        if (value === 'issues') void loadIssues()
       }}>
-        <Tab value="board" label="Übersicht" icon="activity">
+        <Tab value="overview" label="Übersicht" icon="activity"><Box paddingY="sm"><Overview /></Box></Tab>
+        <Tab value="specs" label="Specs" icon="file"><Box paddingY="sm"><SpecsTab /></Box></Tab>
+        <Tab value="issues" label="Issues" icon="bug"><Box paddingY="sm"><Issues /></Box></Tab>
+        <Tab value="setup" label="Setup" icon="settings">
           <Box gap="lg" paddingY="sm">
-            <Decisions />
-            <BoardResults />
             <StatusSection s={s} failed={read(statusError)} working={working} />
+            {s ? <Settings s={s} working={working} /> : null}
             {p && p.name ? <ProjectFacts p={p} failed={read(projectError)} /> : read(projectError) ? <Callout tone="warning">Das Projekt konnte nicht gelesen werden: {read(projectError)}</Callout> : null}
           </Box>
-        </Tab>
-        <Tab value="settings" label="Einstellungen" icon="settings">
-          {s ? <Settings s={s} working={working} /> : <StatusSection s={s} failed={read(statusError)} working={working} />}
         </Tab>
       </Tabs>
     </Stack>
