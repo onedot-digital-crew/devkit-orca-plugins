@@ -13,6 +13,50 @@
             "workspace:read",
             "agent:read",
             "workspace:write",
+            "agent:launch",
+            "notifications:show"
+          ],
+          "commit": "68198d7bf1d81726293d9b1e49cc628a11f3e26f",
+          "contentHash": "28070f1c3d0eb319d71fa3dd0cd52a15f051f0b16b24709bab15c889d6106116",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "devkit"
+            },
+            {
+              "kind": "commands",
+              "name": "devkit Board öffnen"
+            },
+            {
+              "kind": "events",
+              "name": "agent.status.changed"
+            },
+            {
+              "kind": "hooks",
+              "name": "agent.launch.before"
+            },
+            {
+              "detail": "open-board",
+              "kind": "keybindings",
+              "name": "Mod+Alt+D"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "devkit"
+            }
+          ],
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.300",
+          "name": "devkit Board",
+          "version": "0.15.1"
+        },
+        {
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "workspace:read",
+            "agent:read",
+            "workspace:write",
             "agent:launch"
           ],
           "commit": "a85b960f48ba9b1134b40e00c56d3e398d485497",
