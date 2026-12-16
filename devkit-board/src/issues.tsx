@@ -1,5 +1,6 @@
 // The Board's Issues tab: every open issue of the repository, label chips, Starten for one issue or a `cluster:*` bundle of up to five.
-import { atom, Badge, Box, Button, Callout, Checkbox, EmptyState, host, List, ListItem, plugin, read, RelativeTime, Row, set, Skeleton, Spinner, Stack, Text } from 'orca'
+import { atom, Badge, Box, Button, Callout, Checkbox, EmptyState, host, IconButton, ListItem, plugin, read, RelativeTime, Row, set, Skeleton, Spinner, Stack, Text, type Tone } from 'orca'
+import { ListGroup } from './section'
 import type { IssueRow, IssuesView, SpecsAction } from './specs-protocol'
 
 const view = atom<IssuesView | null>(null)
@@ -16,7 +17,8 @@ let reads = 0
 export const loadIssues = () => {
   const n = ++reads
   return plugin.request('issues.read').then(
-    (v: IssuesView) => (n === reads ? (set(view, v), set(failure, null)) : undefined),
+    // A tick whose issue left the startable set (relabelled, closed) drops out, so the bundle start never silently refuses.
+    (v: IssuesView) => (n === reads ? (set(view, v), set(failure, null), set(ticked, stillTicked(v))) : undefined),
     (e: unknown) => (n === reads ? set(failure, text(e)) : undefined)
   )
 }
@@ -34,7 +36,7 @@ export function resetIssues() {
 // fallow-ignore-next-line complexity
 async function start(numbers: number[]) {
   const v = read(view)
-  if (!v?.workspaceId || !v.run || numbers.some((n) => read(busy).includes(n))) return
+  if (!v?.workspaceId || !v.run || numbers.some((n) => read(busy).includes(n) || !startable(v.issues.find((i) => i.number === n)))) return
   const origin = generation
   set(busy, [...read(busy), ...numbers])
   set(note, null)
@@ -59,6 +61,27 @@ const browse = (url: string) => {
 }
 
 const clusters = (issue: IssueRow) => issue.labels.filter((l) => l.startsWith('cluster:'))
+// The triage state labels (skill triage) sort issues into groups; every other label is a filter chip.
+// wontfix stays a visible chip: it is a triage decision the owner must see.
+const states = ['ready-for-agent', 'ready-for-human', 'needs-info', 'needs-triage']
+const chips = (issue: IssueRow) => issue.labels.filter((l) => !states.includes(l) && !l.startsWith('cluster:'))
+type Group = 'needs' | 'running' | 'ready' | 'triage'
+const groupOf = (i: IssueRow): Group =>
+  i.running ? 'running' : i.labels.some((l) => l === 'ready-for-human' || l === 'needs-info') ? 'needs' : i.labels.includes('ready-for-agent') ? 'ready' : 'triage'
+// After a refresh a tick stays only while its issue is still startable and the ticks still share a cluster label.
+const stillTicked = (v: IssuesView) => {
+  const kept = read(ticked).map((t) => v.issues.find((i) => i.number === t)).filter((i): i is IssueRow => startable(i))
+  const shared = kept.map(clusters).reduce((all, l) => all.filter((c) => l.includes(c)), kept.length ? clusters(kept[0]) : [])
+  return shared.length ? kept.map((i) => i.number) : []
+}
+/** Only issues the coordinator may pick up start, alone or bundled; the owner's own issues only open. */
+const startable = (i?: IssueRow) => !!i && groupOf(i) !== 'running' && groupOf(i) !== 'needs' && !i.labels.includes('wontfix')
+const groups: { id: Group; title: string; tone: Tone; open: boolean }[] = [
+  { id: 'needs', title: 'Braucht dich', tone: 'warning', open: true },
+  { id: 'running', title: 'Läuft', tone: 'accent', open: true },
+  { id: 'ready', title: 'Startklar', tone: 'success', open: true },
+  { id: 'triage', title: 'Zu prüfen · Coordinator sortiert ein', tone: 'neutral', open: false }
+]
 
 // fallow-ignore-next-line complexity
 function Row1({ issue, run }: { issue: IssueRow; run: string | null }) {
@@ -66,28 +89,33 @@ function Row1({ issue, run }: { issue: IssueRow; run: string | null }) {
   const picked = read(ticked)
   // Only issues that share a cluster label with every tick can join them.
   const shared = picked.map((n) => clusters(read(view)?.issues.find((i) => i.number === n) ?? issue)).reduce((all, labels) => all.filter((l) => labels.includes(l)), clusters(issue))
-  const joinable = !!clusters(issue).length && !issue.running && !!shared.length && (picked.includes(issue.number) || picked.length < 5)
+  const joinable = !!clusters(issue).length && startable(issue) && !!shared.length && (picked.includes(issue.number) || picked.length < 5)
   return (
     <ListItem>
-      <Stack gap="xs">
-        <Box direction="row" align="start" gap="xs">
-          {joinable ? <Checkbox label={'#' + issue.number} checked={picked.includes(issue.number)} disabled={pending}
-            onChange={(on) => set(ticked, on ? [...picked, issue.number] : picked.filter((n) => n !== issue.number))} /> : null}
-          <Box grow minWidth={0}>
-            <Button size="sm" variant="ghost" onPress={() => browse(issue.url)}>{joinable ? issue.title : '#' + issue.number + ' ' + issue.title}</Button>
-          </Box>
-          {issue.running ? <Badge tone="accent">Läuft</Badge> : (
-            <Row gap="xs" align="center">
-              {pending ? <Spinner label="Wird gestartet" labelHidden /> : null}
-              <Button size="xs" tone="accent" variant="outline" disabled={!run || pending} onPress={() => void start([issue.number])}>Starten</Button>
-            </Row>
+      <Box direction="row" align="start" gap="sm">
+        {joinable ? <Checkbox label={'#' + issue.number} checked={picked.includes(issue.number)} disabled={pending}
+          onChange={(on) => set(ticked, on ? [...picked, issue.number] : picked.filter((n) => n !== issue.number))} /> : null}
+        <Box grow minWidth={0} gap="xs">
+          <Text size="sm" weight="medium">{issue.title}</Text>
+          <Row gap="xs" wrap align="center">
+            <Text size="xs" muted>{'#' + issue.number}</Text>
+            {chips(issue).map((l) => <Badge key={l} tone={l === 'wontfix' ? 'danger' : undefined}>{l}</Badge>)}
+            <Text size="xs" muted><RelativeTime at={issue.createdAt} format="short" /></Text>
+          </Row>
+          {issue.running ? <Text size="xs" tone="accent">Läuft beim Coordinator</Text> : null}
+        </Box>
+        <Box direction="row" gap="xs" align="center" shrink={false}>
+          {pending ? <Spinner label="Wird gestartet" labelHidden /> : null}
+          {!startable(issue) ? (
+            <Button size="xs" variant="outline" icon="open-external" tooltip="Öffnet das Issue auf GitHub" onPress={() => browse(issue.url)}>Öffnen</Button>
+          ) : (
+            <>
+              <IconButton icon="open-external" label="Issue auf GitHub öffnen" size="xs" variant="ghost" onPress={() => browse(issue.url)} />
+              <Button size="xs" tone="accent" variant="outline" icon="play" tooltip="Legt einen Task für dieses Issue an" disabled={!run || pending} onPress={() => void start([issue.number])}>Starten</Button>
+            </>
           )}
         </Box>
-        <Row gap="xs" wrap align="center">
-          {issue.labels.map((l) => <Badge key={l}>{l}</Badge>)}
-          <Text size="xs" muted>Erstellt <RelativeTime at={issue.createdAt} format="short" /></Text>
-        </Row>
-      </Stack>
+      </Box>
     </ListItem>
   )
 }
@@ -99,9 +127,11 @@ export function Issues() {
   const result = read(note)
   const picked = read(ticked)
   if (v && !v.workspaceId && !v.error) return <EmptyState icon="folder" title="Arbeitsbereich öffnen" description="Hier erscheinen die offenen Issues deines Projekts." />
-  const chip = read(label)
-  const labels = [...new Set((v?.issues ?? []).flatMap((i) => i.labels))].sort()
-  const rows = (v?.issues ?? []).filter((i) => !chip || i.labels.includes(chip))
+  const all = v?.issues ?? []
+  const labels = [...new Set(all.flatMap(chips))].sort()
+  // A filter whose label no issue carries any more falls back to Alle, so its reset button never vanishes.
+  const chip = labels.includes(read(label)) ? read(label) : ''
+  const rows = all.filter((i) => !chip || i.labels.includes(chip))
   return (
     <Stack gap="md">
       {result ? <Callout tone={result.ok ? 'success' : 'danger'}><Text size="sm">{result.message}</Text></Callout> : null}
@@ -111,8 +141,8 @@ export function Issues() {
       {v && !v.run && !v.error ? <Text size="xs" muted>Kein Coordinator aktiv: Starten ist erst mit laufendem Coordinator möglich.</Text> : null}
       {labels.length ? (
         <Row gap="xs" wrap>
-          <Button size="xs" variant={chip ? 'outline' : 'solid'} onPress={() => set(label, '')}>Alle</Button>
-          {labels.map((l) => <Button key={l} size="xs" variant={chip === l ? 'solid' : 'outline'} onPress={() => set(label, chip === l ? '' : l)}>{l}</Button>)}
+          <Button size="xs" variant={chip ? 'ghost' : 'solid'} onPress={() => set(label, '')}>{'Alle ' + all.length}</Button>
+          {labels.map((l) => <Button key={l} size="xs" variant={chip === l ? 'solid' : 'ghost'} onPress={() => set(label, chip === l ? '' : l)}>{l + ' ' + all.filter((i) => i.labels.includes(l)).length}</Button>)}
         </Row>
       ) : null}
       {picked.length > 1 ? (
@@ -121,8 +151,14 @@ export function Issues() {
           <Button size="sm" variant="ghost" onPress={() => set(ticked, [])}>Abbrechen</Button>
         </Row>
       ) : null}
-      {v && !v.error && !rows.length ? <Text size="sm" muted>{chip ? 'Keine Issues mit diesem Label.' : 'Keine offenen Issues.'}</Text> : null}
-      {rows.length ? <List label="Issues">{rows.map((i) => <Row1 key={i.number} issue={i} run={v?.run ?? null} />)}</List> : null}
+      {v && !v.error && !rows.length ? <EmptyState icon="check" title={chip ? 'Keine Issues mit diesem Label' : 'Keine offenen Issues'} /> : null}
+      {groups.map((g) => {
+        const list = rows.filter((i) => groupOf(i) === g.id)
+        return list.length ? (
+          <ListGroup key={g.id} id={'issues:' + g.id} title={g.title} count={list.length} tone={g.tone} initial={g.open}
+            renderRows={(limit) => list.slice(0, limit).map((i) => <Row1 key={i.number} issue={i} run={v?.run ?? null} />)} />
+        ) : null
+      })}
     </Stack>
   )
 }

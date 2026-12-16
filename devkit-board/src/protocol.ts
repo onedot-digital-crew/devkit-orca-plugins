@@ -66,8 +66,8 @@ export type Snapshot = { v: 1; at: number; run: BoardRun }
 /** The active workspace; empty strings and lists when Orca names none. */
 export type BoardProject = { project?: string; name: string; stack: string; providers: string[]; design: string }
 
-/** Persisted Board settings, SSH hosts and active project context (auto-push is per repository). */
-export type BoardSettings = { workspaceId?: string | null; error: string | null; overlayError?: string; values: Record<string, string>; configuredValues: Record<string, string>; /** The error per setting that could not be read (`hosts` for the SSH list). */ errors: Record<string, string>; hosts: string[]; configuredHosts: string[] | null; project: boolean }
+/** Persisted Board settings. */
+export type BoardSettings = { error: string | null; overlayError?: string; values: Record<string, string>; configuredValues: Record<string, string>; /** The error per setting that could not be read. */ errors: Record<string, string> }
 
 declare module 'orca' {
   interface PluginPanelEvents {
@@ -87,8 +87,7 @@ declare module 'orca' {
     'board.model': { input: ModelOverride; output: { ok: boolean; message: string } }
     'board.settings': { output: BoardSettings }
     /** Persists one setting and returns its display value or the write error. */
-    'board.setting': { input: { name: string; value: string; workspaceId?: string | null }; output: { ok: boolean; message: string; value: string } }
-    'board.host': { input: { action: 'add' | 'remove'; host: string }; output: { ok: boolean; message: string; hosts: string[]; configuredHosts: string[] | null } }
+    'board.setting': { input: { name: string; value: string }; output: { ok: boolean; message: string; value: string } }
     /** Shows the terminal of a card or the coordinator. */
     'board.open': { input: { terminal: string }; output: { ok: boolean; message: string } }
   }

@@ -1,9 +1,9 @@
 // The trusted worker reads status and settings and applies selected fixes.
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { devkit, run } from './exec'
+import { devkit } from './exec'
 import type { BoardModelChoice, BoardRunView, BoardStatus, ModelTier, Snapshot } from './protocol'
 import activateSpecs from './specs-worker'
 import { activeWorkspace, catalog, isLocal, launchModel, modelArgs, openTerminal, orca as cli, projectKey, readProject, readRun, RUNTIMES, TIERS } from './work'
@@ -14,15 +14,8 @@ const MINUTES = 60_000
 type Config = Record<string, unknown>
 const ONOFF = ['on', 'off']
 const SETTINGS: Record<string, { key: string; fallback: string; choices: string[] }> = {
-  codex: { key: 'codex', fallback: 'auto', choices: ['auto', ...ONOFF] },
-  pi: { key: 'pi', fallback: 'auto', choices: ['auto', ...ONOFF] },
-  'auto-commit': { key: 'auto_commit', fallback: 'off', choices: ONOFF },
-  'review-fixes': { key: 'review_fixes', fallback: 'ask', choices: ['ask', 'auto'] },
-  'e2e-setup': { key: 'e2e_setup', fallback: 'on', choices: ONOFF },
-  'code-mode': { key: 'code_mode', fallback: 'off', choices: ONOFF },
-  channel: { key: 'channel', fallback: 'stable', choices: ['stable', 'latest'] }
+  'code-mode': { key: 'code_mode', fallback: 'off', choices: ONOFF }
 }
-const HOSTS = ['settings', 'global', 'OD_ALLOWED_SSH_HOSTS']
 const object = (value: unknown): value is Config => value !== null && typeof value === 'object' && !Array.isArray(value)
 const get = (value: unknown, key: string): unknown => object(value) && Object.hasOwn(value, key) ? value[key] : undefined
 const at = (data: Config, path: string[]) => path.reduce<unknown>(get, data)
@@ -32,8 +25,6 @@ const USER_CONFIG = 'config.json'
 // #3971 (comment 7726399543) requires a Board-owned file. Keep its format private
 // to the Board until a consumer is agreed. Optional top-level keys:
 // - Per-setting keys from SETTINGS: normalized string values.
-// - auto_push: repo key -> "on" or "off".
-// - hosts: hostname -> true (add) or false (remove) relative to config.json.
 // - models: tier -> BoardModelChoice; omitting a tier clears the preference.
 const OVERLAY = 'board-config.json'
 
@@ -103,59 +94,14 @@ function section(data: Config, key: string): Config {
   return value
 }
 
-async function repoKey(cwd: string): Promise<string | undefined> {
-  const git = async (args: string[]) => (await run('git', args, { cwd, timeout: 5_000, env: { ...process.env, LC_ALL: 'C' } })).stdout
-  const root = await git(['rev-parse', '--show-toplevel']).then((out) => out.replace(/\n$/, '')).catch((error: NodeJS.ErrnoException & { stderr?: string }) => {
-    if (error.stderr?.startsWith('fatal: not a git repository')) return undefined
-    throw new Error('Could not resolve the Git worktree')
-  })
-  if (!root) return
-  const url = await git(['config', '--local', '--includes', '--null', '--get', 'remote.origin.url']).then((out) => out.slice(0, -1)).catch((error: { code?: string | number }) => {
-    if (error.code === 1) return ''
-    throw new Error('Could not read the Git origin')
-  })
-  const origin = url.replace(/\/+$/, '').replace(/\.git$/, '')
-  const match = origin.includes('://')
-    ? /^[^:]+:\/\/([^/]+)\/(.+)$/.exec(origin)
-    : /^((?:[^@/:]+@)?(?:\[[^\]]+\]|[^:]+)):(.+)$/.exec(origin)
-  const host = match?.[1].split('@').pop()?.match(/^\[[^\]]+\]|^[^:]+/)?.[0].toLowerCase()
-  return host && match ? `${host}/${match[2].replace(/^\/+/, '')}` : realpathSync(root)
-}
-
 function display(value: unknown, fallback: string): string {
   if (value === true || value === 'true') return 'on'
   if (value === false || value === 'false') return 'off'
   return typeof value === 'string' && value.trim() ? value.trim() : fallback
 }
 
-function hostLists(data: Config, overlay: Config) {
-  const value = at(data, HOSTS)
-  const configuredHosts = [...new Set(typeof value === 'string' ? value.split(/[,\s]+/).filter(Boolean) : [])]
-  const result = new Set(configuredHosts)
-  const overrides = get(overlay, 'hosts')
-  if (object(overrides)) {
-    for (const [host, add] of Object.entries(overrides)) {
-      if (add === true) result.add(host)
-      if (add === false) result.delete(host)
-    }
-  }
-  return { hosts: [...result], configuredHosts }
-}
-
-function autoPush(repo: string | undefined, data: Config, overlay: Config): string {
-  if (!repo) return 'off'
-  const value = at(overlay, ['auto_push', repo]) ?? at(data, ['settings', 'repos', repo, 'auto_push'])
-  return display(value, 'off') === 'on' ? 'on' : 'off'
-}
-
 function readOverlay(path = join(home(), OVERLAY)) {
   const saved = readConfig(path)
-  if (Object.values(section(saved, 'hosts')).some((value) => typeof value !== 'boolean')) {
-    throw new Error(`${OVERLAY}: invalid hosts entry`)
-  }
-  if (Object.values(section(saved, 'auto_push')).some((value) => value !== 'on' && value !== 'off')) {
-    throw new Error(`${OVERLAY}: invalid auto_push entry`)
-  }
   for (const { key, choices } of Object.values(SETTINGS)) {
     const value = get(saved, key)
     if (value !== undefined && (typeof value !== 'string' || !choices.includes(value))) {
@@ -165,7 +111,7 @@ function readOverlay(path = join(home(), OVERLAY)) {
   return { saved, models: section(saved, 'models') }
 }
 
-async function readSettings(cwd?: string) {
+function readSettings() {
   const data = readConfig(join(home(), USER_CONFIG))
   let overlay: Config = {}
   let overlayError: string | undefined
@@ -182,34 +128,7 @@ async function readSettings(cwd?: string) {
     configuredValues[name] = display(configured, fallback)
     values[name] = display(get(overlay, key) ?? configured, fallback)
   }
-  if (cwd) {
-    try {
-      const repo = await repoKey(cwd)
-      configuredValues['auto-push'] = autoPush(repo, data, {})
-      values['auto-push'] = autoPush(repo, data, overlay)
-    } catch (error) {
-      errors['auto-push'] = String(error)
-    }
-  }
-  return { values, configuredValues, errors, ...(overlayError ? { overlayError } : {}), ...hostLists(data, overlay) }
-}
-
-function saveHost(action: 'add' | 'remove', host: string) {
-  if (action !== 'add' && action !== 'remove') throw new Error('Invalid SSH host action')
-  if (typeof host !== 'string' || !host || (action === 'add' && /^-|[^a-zA-Z0-9@._:[\]-]/.test(host))) {
-    throw new Error('Invalid SSH host')
-  }
-  const path = join(home(), USER_CONFIG)
-  const before = readConfig(path)
-  const overlay = updateOverlay((data) => {
-    data.hosts = { ...section(data, 'hosts'), [host]: action === 'add' }
-  })
-  try {
-    return hostLists(readConfig(path), overlay)
-  } catch {
-    // The overlay was saved even if the user's concurrent edit is unreadable.
-    return { hosts: hostLists(before, overlay).hosts, configuredHosts: null }
-  }
+  return { values, configuredValues, errors, ...(overlayError ? { overlayError } : {}) }
 }
 
 /** The part of `devkit status --json` the Board reads. */
@@ -244,7 +163,11 @@ function project(raw: Raw) {
     stagedVersion: raw.staged_version ?? null,
     channel: raw.channel ?? '',
     checkedAt: raw.last_check_age_secs == null ? null : Date.now() - raw.last_check_age_secs * 1000,
-    items: (raw.items ?? []).filter((i) => !skipLogin(i.id)).map((i) => ({ ...i, runnable: RUNNABLE.has(i.id) })),
+    items: (raw.items ?? []).filter((i) => !skipLogin(i.id)).map((i) => {
+      // Older devkit status rows can lack a command; an empty one hides the terminal line instead of crashing Setup.
+      const command = Array.isArray(i.command) && i.command.every((c) => typeof c === 'string') ? i.command : []
+      return { ...i, command, runnable: RUNNABLE.has(i.id) && command.length > 0 }
+    }),
     tools: (raw.tools ?? []).map((t) => ({ name: t.name, installed: !!t.installed, outdated: !!t.outdated })),
     tiers: raw.tiers ?? null,
     models: (raw.model_health ?? [])
@@ -262,16 +185,6 @@ async function activeProject(workspaceId?: string | null): Promise<string> {
   const cwd = localPath(active)
   if (!cwd || active?.id !== workspaceId) throw new Error(changed)
   return cwd
-}
-
-async function saveAutoPush(value: string, workspaceId?: string | null): Promise<void> {
-  if (!ONOFF.includes(value)) throw new Error('Invalid Auto-Push value')
-  const repo = await repoKey(await activeProject(workspaceId))
-  if (!repo) throw new Error('Auto-Push requires a Git repository')
-  await activeProject(workspaceId)
-  updateOverlay((overlay) => {
-    overlay.auto_push = { ...section(overlay, 'auto_push'), [repo]: value }
-  })
 }
 
 function saveSetting(name: string, value: string): void {
@@ -468,30 +381,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('board.settings', async () => {
-    const active = await activeWorkspace().catch(() => undefined)
-    const cwd = localPath(active)
-    const settings = await readSettings(cwd).then(
-      (settings) => ({ error: null, ...settings }),
-      (error: unknown) => ({ error: message(error), values: {} as Record<string, string>, configuredValues: {}, errors: {} as Record<string, string>, hosts: [], configuredHosts: [] })
-    )
-    return { ...settings, project: !!cwd, workspaceId: active?.id ?? null }
-  })
-
-  orca.panels.handle('board.setting', async ({ name, value, workspaceId }) => {
     try {
-      if (name === 'auto-push') await saveAutoPush(value, workspaceId)
-      else saveSetting(name, value)
-      return { ok: true, message: '', value }
+      return { error: null, ...readSettings() }
     } catch (error) {
-      return { ok: false, message: message(error), value: '' }
+      return { error: message(error), values: {}, configuredValues: {}, errors: {} }
     }
   })
 
-  orca.panels.handle('board.host', async ({ action, host }) => {
+  orca.panels.handle('board.setting', async ({ name, value }) => {
     try {
-      return { ok: true, message: '', ...saveHost(action, host) }
+      saveSetting(name, value)
+      return { ok: true, message: '', value }
     } catch (error) {
-      return { ok: false, message: message(error), hosts: [], configuredHosts: [] }
+      return { ok: false, message: message(error), value: '' }
     }
   })
 

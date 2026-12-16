@@ -40,11 +40,13 @@ const run = {
 const runView = (extra: Record<string, unknown> = {}) => ({ workspaceId: 'w1', at: Date.now(), run, error: null, ...extra })
 const issue = (number: number, title: string, labels: string[], extra: Record<string, unknown> = {}) => ({ number, title, url: 'https://example.com/issues/' + number, createdAt: ago(60 * 24 * number % 9), labels, cluster: labels.find((l) => l.startsWith('cluster:')) ?? null, running: false, ...extra })
 const issues = { workspaceId: 'w1', error: null, run: 'run_demo', issues: [
-  issue(4224, 'Cart total ignores the voucher', ['bug']),
-  issue(4231, 'Review comments lose their thread', ['cluster:review']),
-  issue(4232, 'Review summary shows a stale count', ['cluster:review']),
-  issue(4233, 'Review banner overlaps the diff', ['cluster:review']),
-  issue(4240, 'Export the invoice as CSV', ['feature'], { running: true })
+  issue(4224, 'Cart total ignores the voucher', ['bug', 'ready-for-agent']),
+  issue(4231, 'Review comments lose their thread', ['cluster:review', 'ready-for-agent']),
+  issue(4232, 'Review summary shows a stale count', ['cluster:review', 'ready-for-agent']),
+  issue(4233, 'Review banner overlaps the diff', ['cluster:review', 'ready-for-agent']),
+  issue(4240, 'Export the invoice as CSV', ['feature'], { running: true }),
+  issue(4250, 'Which carrier for pallets?', ['enhancement', 'ready-for-human']),
+  issue(4260, 'Odd line in the sync log', ['bug'])
 ] }
 const project = { name: 'shop', project: 'shop', stack: 'nuxt', providers: ['codegraph', 'context7'], design: '1 .pen canvas' }
 
@@ -74,7 +76,7 @@ const base = {
   'board.run': () => runView(),
   'issues.read': () => issues,
   'board.project': () => project,
-  'board.settings': () => ({ workspaceId: 'w1', project: true, error: null, values: { 'auto-push': 'off', codex: 'auto', pi: 'auto', 'auto-commit': 'on', 'review-fixes': 'auto', 'code-mode': 'on', 'e2e-setup': 'on', channel: 'latest' }, hosts: ['build.example.org'], configuredHosts: ['build.example.org'], configuredValues: { 'auto-commit': 'off', channel: 'stable' }, errors: {} })
+  'board.settings': () => ({ error: null, values: { 'code-mode': 'on' }, configuredValues: {}, errors: {} })
 }
 
 const tabs = (name: string, extra: Record<string, unknown> = {}) => ({ persisted: { plugin: { tab: name } }, requests: { ...base, ...specs.good.requests, ...extra } })

@@ -31,7 +31,7 @@ const saving = atom<{ name: string; value: string } | null>(null)
 const busy = atom<string | null>(null)
 const note = atom<string | null>(null)
 /** The open page: the Board itself, or a sub-page a settings row leads to. */
-const page = atom<'board' | 'models' | 'hosts'>('board')
+const page = atom<'board' | 'models'>('board')
 
 const text = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -84,7 +84,7 @@ const loadSettings = () => {
   const fresh = latest('settings')
   return plugin.request('board.settings').then(
     fresh((v: BoardSettings) => set(settings, v)),
-    fresh((e: unknown) => set(settings, { error: text(e), values: {}, configuredValues: {}, errors: {}, hosts: [], configuredHosts: [], project: false }))
+    fresh((e: unknown) => set(settings, { error: text(e), values: {}, configuredValues: {}, errors: {} }))
   )
 }
 // A pending read predates the write. Replace it so unrelated changes still arrive.
@@ -133,7 +133,7 @@ async function change(name: string, value: string): Promise<void> {
   const origin = generation
   set(busy, name)
   set(saving, { name, value })
-  const answer = await plugin.request('board.setting', { name, value, ...(name === 'auto-push' ? { workspaceId: read(settings)?.workspaceId ?? null } : {}) }).catch((e) => ({ ok: false, message: text(e), value: '' }))
+  const answer = await plugin.request('board.setting', { name, value }).catch((e) => ({ ok: false, message: text(e), value: '' }))
   if (origin !== generation) {
     set(saving, null)
     set(busy, null)
@@ -148,25 +148,6 @@ async function change(name: string, value: string): Promise<void> {
   }
   set(rowErrors, answer.ok ? Object.fromEntries(Object.entries(read(rowErrors)).filter(([k]) => k !== name)) : { ...read(rowErrors), [name]: answer.message })
   set(saving, null)
-  set(busy, null)
-}
-
-async function changeHost(action: 'add' | 'remove', host: string): Promise<void> {
-  const origin = generation
-  set(busy, 'hosts')
-  const answer = await plugin.request('board.host', { action, host }).catch((e) => ({ ok: false, message: text(e), hosts: [] as string[], configuredHosts: [] as string[] }))
-  if (origin !== generation) {
-    set(busy, null)
-    void loadSettings()
-    return
-  }
-  const s = read(settings)
-  if (answer.ok && s) {
-    refreshAfterWrite()
-    set(settings, { ...s, hosts: answer.hosts, configuredHosts: answer.configuredHosts, errors: { ...s.errors, hosts: '' } })
-  }
-  const { hosts: _cleared, ...kept } = read(rowErrors)
-  set(rowErrors, answer.ok ? kept : { ...kept, hosts: answer.message })
   set(busy, null)
 }
 
@@ -315,12 +296,12 @@ function StatusSection({ s, failed, working }: { s: BoardStatus | null; failed: 
         {s.items.map((i) => (
           <Item key={i.id} icon="warning" title={STATUS_TITLE[i.id] ?? i.title} tone="warning"
             help={i.runnable && i.id === 'missing_tools' && missing ? 'Fehlt: ' + missing : undefined}
-            note={i.runnable ? undefined : 'Im Terminal ausführen: ' + i.command.join(' ')}>
+            note={terminalNote(i)}>
             {i.runnable && ACTIONS[i.id] ? (
               <Box direction="row" align="center" gap="xs">
                 {working === i.id ? <Spinner label={(STATUS_TITLE[i.id] ?? i.title) + ' läuft'} labelHidden /> : null}
                 <Button size="xs" tone={i.id === primary ? 'accent' : 'neutral'} variant={i.id === primary ? 'solid' : 'outline'}
-                  disabled={working !== null} onPress={() => fix(i.id)}>{ACTIONS[i.id](s)}</Button>
+                  tooltip="Behebt das mit einem devkit-Befehl" disabled={working !== null} onPress={() => fix(i.id)}>{ACTIONS[i.id](s)}</Button>
               </Box>
             ) : null}
           </Item>
@@ -382,8 +363,8 @@ function WorkerCard({ card }: { card: BoardCard }) {
         <Phases card={card} />
         {card.terminal || card.pr ? (
           <Row gap="xs" wrap>
-            {card.terminal ? <Button size="xs" variant="outline" icon="terminal" onPress={() => void open(card.terminal ?? '')}>Terminal</Button> : null}
-            {card.pr ? <Button size="xs" variant="outline" icon="branch" onPress={() => void browse(card.pr?.url ?? '')}>{'PR #' + card.pr.number}</Button> : null}
+            {card.terminal ? <Button size="xs" variant="outline" icon="terminal" tooltip="Zeigt das Terminal dieses Workers" onPress={() => void open(card.terminal ?? '')}>Terminal</Button> : null}
+            {card.pr ? <Button size="xs" variant="outline" icon="branch" tooltip="Öffnet den Pull Request auf GitHub" onPress={() => void browse(card.pr?.url ?? '')}>{'PR #' + card.pr.number}</Button> : null}
           </Row>
         ) : null}
       </Stack>
@@ -423,7 +404,7 @@ function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: bo
               <Row gap="xs" align="center"><Text tone="success">●</Text><Text weight="semibold">Coordinator läuft</Text></Row>
               <Text size="xs" muted>{[holder.host, holder.agent, holder.since ? 'seit ' + since(holder.since) : ''].filter(Boolean).join(' · ')}</Text>
             </Stack>
-            {holder.terminal ? <Button size="sm" variant="outline" icon="terminal" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button> : null}
+            {holder.terminal ? <Button size="sm" variant="outline" icon="terminal" tooltip="Zeigt das Terminal des Coordinators" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button> : null}
           </Box>
         ) : (
           <Stack gap="sm">
@@ -432,7 +413,7 @@ function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: bo
               <Stack gap="sm">
                 <Text size="sm" muted>{(projectName ? 'Für ' + projectName : 'Für dieses Projekt') + ' läuft gerade kein Coordinator. Er arbeitet die bereiten Specs und Issues ab und startet die Worker.'}</Text>
                 <Box direction="row" align="center" gap="sm">
-                  <Button tone="accent" variant="solid" icon="play" disabled={pending || stale || !read(runView)?.workspaceId} onPress={() => void startCoordinator()}>Coordinator starten</Button>
+                  <Button tone="accent" variant="solid" icon="play" tooltip="Startet den Coordinator für dieses Projekt" disabled={pending || stale || !read(runView)?.workspaceId} onPress={() => void startCoordinator()}>Coordinator starten</Button>
                   {pending ? <Spinner label="Coordinator startet" /> : null}
                 </Box>
                 <Text size="xs" muted>Startet einen neuen Tab mit /coordinate und dem Modell aus den devkit-Einstellungen.</Text>
@@ -526,9 +507,10 @@ function modelLabel(choices: ModelChoice[]) {
   return (c: BoardModelChoice) => `${c.runtime} · ${c.model}` + (choices.filter((o) => o.runtime === c.runtime && o.model === c.model).length > 1 ? ` (${c.provider})` : '')
 }
 
-function modelOptions(choices: ModelChoice[], saved?: BoardModelChoice) {
+function modelOptions(choices: ModelChoice[], saved?: BoardModelChoice, auto?: ModelChoice | null) {
   const label = modelLabel(choices)
-  const baseline = { value: 'auto', label: saved ? 'Zurück zu Auto' : 'Auto', disabled: !saved }
+  const used = auto ? ` (${label(auto)})` : ''
+  const baseline = { value: 'auto', label: (saved ? 'Zurück zu Auto' : 'Auto') + used, disabled: !saved }
   const current = saved ? [{ value: 'current', label: `${saved.runtime} · ${saved.model} (${saved.provider})`, disabled: true }] : []
   return [baseline, ...current, ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]
 }
@@ -554,12 +536,12 @@ function EffortPick({ tier, saved, choice, disabled }: { tier: string; saved: Bo
   )
 }
 
-function ModelPick({ tier, saved, choices, disabled }: { tier: string; saved?: BoardModelChoice; choices: ModelChoice[]; disabled: boolean }) {
+function ModelPick({ tier, saved, choices, disabled, auto }: { tier: string; saved?: BoardModelChoice; choices: ModelChoice[]; disabled: boolean; auto?: ModelChoice | null }) {
   const offered = saved && choices.find((c) => c.runtime === saved.runtime && c.provider === saved.provider && c.model === saved.model)
   return (
     <Stack gap="xs">
       <Select label={'Modell für ' + title(tier)} labelHidden value={saved ? 'current' : 'auto'} disabled={disabled}
-        options={modelOptions(choices, saved)}
+        options={modelOptions(choices, saved, auto)}
         onChange={(v) => {
           if (v === 'auto' && saved) return void save({ tier, choice: null })
           const c = choices[Number(v)]
@@ -574,18 +556,23 @@ function modelChoices(workspaceId: BoardStatus['workspaceId'], row?: ModelTier) 
   return read(catalog)?.choices ?? (workspaceId === undefined ? row?.choices ?? [] : [])
 }
 
+const terminalNote = (i: BoardStatus['items'][number]) => i.runnable || !i.command.length ? undefined : 'Im Terminal ausführen: ' + i.command.join(' ')
+
 const accountNote: Record<string, string> = { system: ' · Pi-Login nicht verglichen', mismatch: ' · Pi-Login weicht ab, devkit sync ausführen', unverified: ' · Pi-Login ungeprüft', pi_login_unverified: ' · Pi-Login ungeprüft' }
+
+/** Where the CLI's model comes from, then what it runs. */
+function modelHelp(row?: ModelTier) {
+  const source = row?.source === 'override' ? 'CLI-Auswahl' : 'CLI-Auto'
+  if (row?.effective) return [source, row.effective.runtime, row.effective.provider, row.effective.effort, row.effective.model].join(' · ')
+  return row?.source === 'override' ? source : undefined
+}
 
 function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row?: ModelTier; working: string | null }) {
   const effective = row?.effective ?? null
   const saved = s.boardChoices?.[tier]
   const warn = health(s, effective)
   const account = row?.account
-  const cliOverride = row?.source === 'override'
-  const cliSource = cliOverride ? 'CLI-Auswahl' : 'CLI-Auto'
-  const help = effective
-    ? [cliSource, effective.runtime, effective.provider, effective.effort, effective.model].join(' · ')
-    : cliOverride ? cliSource : undefined
+  const help = modelHelp(row)
   return (
     <Stack gap="none">
       <Item icon="bot" title={title(tier)} value={warn?.label} tone={warn?.tone}
@@ -600,7 +587,7 @@ function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row
             <Button size="xs" variant="outline" disabled={working !== null}
               onPress={() => void save({ tier, choice: null })}>Zurück zu Auto</Button>
           </Stack>
-        ) : <ModelPick tier={tier} saved={saved} choices={modelChoices(s.workspaceId, row)} disabled={working !== null} />}
+        ) : <ModelPick tier={tier} saved={saved} choices={modelChoices(s.workspaceId, row)} disabled={working !== null} auto={row?.source === 'auto' ? effective : null} />}
       </Box>
     </Stack>
   )
@@ -628,7 +615,7 @@ function ModelsPage({ s, working }: { s: BoardStatus; working: string | null }) 
   )
 }
 
-const AUTO3 = [{ value: 'auto', label: 'Auto' }, { value: 'on', label: 'An' }, { value: 'off', label: 'Aus' }]
+const ONOFF = [{ value: 'on', label: 'An' }, { value: 'off', label: 'Aus' }]
 
 function settingsControls(working: string | null) {
   const cfg = read(settings)
@@ -645,23 +632,16 @@ function settingsControls(working: string | null) {
   const feedback = (name: string) => pending?.name === name
     ? <Spinner label="Wird gespeichert" />
     : errors[name] ? <Text size="xs" tone="danger">{errors[name]}</Text> : null
-  const dropdown = (name: string, label: string, options: { value: string; label: string }[]) => (
-    <Box key={name} paddingX="sm" paddingY="xs" gap="xs">
-      {values[name] === undefined ? <Text size="sm">{label}</Text> : (
-        <Select label={label} value={values[name]} options={options} disabled={disabled} onChange={(v) => void change(name, v)} />
-      )}
-      {configured(name, options)}
-      {feedback(name)}
-    </Box>
-  )
-  const toggle = (name: string, label: string) => (
+  const hint = (help?: string) => help ? <Text size="xs" muted>{help}</Text> : null
+  const toggle = (name: string, label: string, help?: string) => (
     <Box key={name} padding="sm" gap="sm">
       {values[name] === undefined ? <Text size="sm">{label}</Text> : <Switch label={label} checked={values[name] === 'on'} disabled={disabled} onChange={(on) => void change(name, on ? 'on' : 'off')} />}
-      {configured(name, AUTO3)}
+      {hint(help)}
+      {configured(name, ONOFF)}
       {feedback(name)}
     </Box>
   )
-  return { cfg, errors, values, dropdown, toggle }
+  return { cfg, toggle }
 }
 
 function modelSummary(s: BoardStatus) {
@@ -673,7 +653,7 @@ function modelSummary(s: BoardStatus) {
 
 /** Settings rows use the Board overlay and read each saved value back. */
 function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
-  const { cfg, errors, values, dropdown, toggle } = settingsControls(working)
+  const { cfg, toggle } = settingsControls(working)
   const ready = cfg && !cfg.error
   const state = !s.enabled ? 'devkit ist aus' : s.stagedVersion ? 'Update bereit' : s.items.some((i) => i.id === 'update') ? 'Update fällig' : 'Aktuell'
   const update = s.items.find((i) => i.id === 'update' && i.runnable)
@@ -684,20 +664,8 @@ function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
       {cfg?.overlayError ? <Callout tone="warning" title="Board-Einstellungen nicht lesbar"><Text size="sm">{cfg.overlayError}</Text></Callout> : null}
       <Section title="Agenten und Modelle">
         <Item icon="bot" title="Modelle pro Aufgabe" help={modelSummary(s)} go onPress={() => openModels(s.workspaceId)} />
-        {ready ? toggle('code-mode', 'Claude Code Mode (neue Orca-Terminals)') : null}
+        {ready ? toggle('code-mode', 'Claude Code Mode (neue Orca-Terminals)', 'Claude arbeitet in einer Code-Umgebung statt Tool für Tool. Experimentell, Standard aus.') : null}
       </Section>
-      {ready ? (
-        <Section title="Arbeitsweise">
-          <Text size="xs" muted>Gespeicherte Einstellungen gelten nur im Board.</Text>
-          {dropdown('codex', 'Codex', AUTO3)}
-          {dropdown('pi', 'Pi', AUTO3)}
-          {toggle('auto-commit', 'Auto-Commit')}
-          {dropdown('review-fixes', 'Review-Fixes', [{ value: 'ask', label: 'Fragen' }, { value: 'auto', label: 'Automatisch' }])}
-          {cfg.project ? toggle('auto-push', 'Auto-Push für dieses Projekt') : null}
-          {toggle('e2e-setup', 'E2E-Setup')}
-          {dropdown('channel', 'Quelle und Kanal', [...new Set(['stable', 'latest', values.channel].filter(Boolean))].map((c) => ({ value: c, label: c })))}
-        </Section>
-      ) : null}
       <Section title="Updates">
         <Item icon="package" title="Version" help={state} value={short(s.version)} />
         {update ? (
@@ -706,51 +674,7 @@ function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
           </Item>
         ) : null}
       </Section>
-      {ready ? (
-        <Section title="Zugriff">
-          <Item icon="globe" title="SSH-Hosts" value={errors.hosts ? undefined : cfg.hosts.length + ' im Board'} note={errors.hosts || undefined} tone={errors.hosts ? 'danger' : undefined} go onPress={() => set(page, 'hosts')} />
-        </Section>
-      ) : null}
     </Box>
-  )
-}
-
-function ConfiguredHosts({ hosts }: { hosts: string[] | null }) {
-  return (
-    <Section title="In config.json eingetragen">
-      {hosts === null ? <Item icon="warning" title="config.json konnte nach dem Speichern nicht gelesen werden." tone="warning" />
-        : hosts.length ? hosts.map((h) => <Item key={h} icon="globe" title={h} />) : <Item icon="globe" title="Keine Hosts eingetragen" />}
-    </Section>
-  )
-}
-
-/** The configured hosts are read-only; edits change only the Board list. */
-function HostsPage({ working }: { working: string | null }) {
-  const cfg = read(settings)
-  const hosts = cfg?.hosts ?? []
-  const unread = cfg?.error || cfg?.errors.hosts
-  const error = unread || cfg?.overlayError || read(rowErrors).hosts
-  const disabled = working !== null || !!cfg?.overlayError
-  return (
-    <Stack gap="md">
-      <Box direction="row" align="center" gap="xs">
-        <Button size="xs" variant="ghost" onPress={() => set(page, 'board')}>Zurück</Button>
-        <Heading level={3}>SSH-Hosts</Heading>
-      </Box>
-      <Text size="xs" muted>SSH-Freigaben werden hier nicht geändert.</Text>
-      {!unread && cfg ? <ConfiguredHosts hosts={cfg.configuredHosts} /> : null}
-      <Section title="Hostliste nur im Board">
-        {unread ? null : hosts.length ? hosts.map((h) => (
-          <Item key={h} icon="globe" title={h}>
-            <IconButton icon="delete" label={h + ' entfernen'} size="xs" variant="ghost" disabled={disabled} onPress={() => void changeHost('remove', h)} />
-          </Item>
-        )) : <Item icon="globe" title="Keine Hosts im Board" />}
-        <Box paddingX="sm" paddingY="xs">
-          <Input label="Host hinzufügen" placeholder="Host hinzufügen" disabled={!!cfg?.error || disabled} onSubmit={(v) => void changeHost('add', v.trim())} />
-        </Box>
-      </Section>
-      {error ? <Text size="xs" tone="danger">{error}</Text> : null}
-    </Stack>
   )
 }
 
@@ -784,7 +708,7 @@ export default function Panel() {
       <Stack gap="md">
         {failure ? <Callout tone="danger">{failure}</Callout> : null}
         {read(statusError) ? <Callout tone="warning" title="devkit status fehlgeschlagen"><Text size="sm">{read(statusError)}</Text></Callout> : null}
-        {sub === 'hosts' ? <HostsPage working={working} /> : <ModelsPage s={s} working={working} />}
+        <ModelsPage s={s} working={working} />
       </Stack>
     )
   }

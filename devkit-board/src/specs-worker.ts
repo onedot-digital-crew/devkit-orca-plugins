@@ -202,7 +202,7 @@ async function call<T>(args: string[], root: string): Promise<T> {
       if (!/no_active_sender_terminal/.test(reason(e))) throw e
     }
     // Specs are local only. Pin the terminal to the server that owns the checked workspace.
-    const bin = (await devkit(['orca-detect', '--print-bin'], 15_000)).trim()
+    const bin = process.env.ORCA_CLI_COMMAND || 'orca'
     const dir = await mkdtemp(join(tmpdir(), 'specs-call-'))
     const out = join(dir, 'out')
     try {

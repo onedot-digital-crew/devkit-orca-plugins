@@ -179,14 +179,14 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
           {!blocked ? <SpecMeta row={row} /> : null}
           {row.gates.map((gate) => <Decision key={gate.id} gate={gate} working={working} />)}
           <Row gap="xs" wrap align="center">
-            {workspaceId && row.terminal ? <Button size="xs" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
-            {row.task?.pr ? <Button size="xs" variant="outline" onPress={() => browse(row.task?.pr ?? '')}>Pull Request öffnen</Button> : null}
+            {workspaceId && row.terminal ? <Button size="xs" icon="terminal" tooltip="Zeigt das Terminal dieser Spec" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
+            {row.task?.pr ? <Button size="xs" variant="outline" icon="branch" tooltip="Öffnet den Pull Request auf GitHub" onPress={() => browse(row.task?.pr ?? '')}>Pull Request öffnen</Button> : null}
           </Row>
           {row.group === 'ready' ? <StartSpec id={row.id} working={working} /> : null}
         </Stack>
       </Collapsible>
         </Box>
-        {workspaceId && row.file ? <Button size="xs" icon="file" variant="ghost" onPress={() => openSpec(workspaceId, row.id)}>Öffnen</Button> : null}
+        {workspaceId && row.file ? <Button size="xs" icon="file" variant="ghost" tooltip="Öffnet die Spec-Datei" onPress={() => openSpec(workspaceId, row.id)}>Öffnen</Button> : null}
       </Box>
       {blocked ? <SpecMeta row={row} /> : null}
     </Stack>

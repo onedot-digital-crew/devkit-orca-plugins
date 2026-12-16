@@ -82,9 +82,8 @@ export async function runSettings(api: OrcaWorkerApi): Promise<Settings> {
 }
 
 let orcaBin: string | undefined
-// Bare `orca` can be GNOME's screen reader: ask devkit which binary is Orca.
 export async function orca<T>(args: string[], timeout = 20_000): Promise<T> {
-  orcaBin ??= (await devkit(['orca-detect', '--print-bin'], Math.min(timeout, 15_000))).trim()
+  orcaBin ??= process.env.ORCA_CLI_COMMAND || 'orca'
   const answer = JSON.parse((await run(orcaBin, [...args, '--json'], { timeout, maxBuffer: 8 << 20 })).stdout)
   return (answer.result ?? answer) as T
 }
@@ -123,12 +122,15 @@ type RawTask = { id: string; status: string; task_title?: string; spec?: string;
 type RawGate = { id: string; taskId?: string; task_id?: string; status: string; question?: string; created_at?: string }
 type RawWorker = {
   taskId: string; terminalState: string; agentTerminalHandle?: string | null
-  projection: { provider?: { id?: string; model?: string | null }; host?: { kind?: string; id?: string }; outcome?: string; attention?: { requiresAction?: boolean }; liveness?: { verdict?: string }; resource?: { state?: string } }
-  resource?: { worktreeId?: string }
+  projection?: { provider?: { id?: string; model?: string | null }; host?: { kind?: string; id?: string }; outcome?: string; attention?: { requiresAction?: boolean }; liveness?: { verdict?: string }; resource?: { state?: string } }
+  resource?: { worktreeId?: string } | null
+  // Rows from paired servers carry no projection, only these.
+  workerState?: string; dispatchStatus?: string; server?: { name?: string }
 }
 type RawPr = { number: number; url: string; headRefName: string; isCrossRepository?: boolean; isDraft: boolean; reviewDecision?: string; autoMergeRequest?: unknown; statusCheckRollup?: { status?: string; state?: string; conclusion?: string }[] }
-const stamp = (s?: string | null) => (s ? Date.parse(s.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? '' : 'Z')) : null)
-const cap = (s: string) => s.replace(/^./, (c) => c.toUpperCase())
+// Orca has sent both ISO strings and epoch numbers; anything else reads as unknown instead of crashing the view.
+const stamp = (s?: string | number | null) => (typeof s === 'number' ? s : typeof s === 'string' && s ? Date.parse(s.replace(' ', 'T') + (/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? '' : 'Z')) : null)
+const cap = (s: unknown) => String(s).replace(/^./, (c) => c.toUpperCase())
 const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
 
 /** Umsetzen · Review · CI · Merge from the open pull request of the worker's branch. */
@@ -152,11 +154,17 @@ async function openPrs(path: string | undefined): Promise<RawPr[] | null> {
 
 type Read = { workers: RawWorker[]; tasks: RawTask[]; gates: RawGate[]; prs: RawPr[] | null; members: { id: string; branch?: string | null }[] }
 
+/** The fields cardOf reads, rebuilt from a paired-server row that has no projection. Liveness stays unknown (card reads 'idle') until Orca supplies a verdict. */
+function remoteProjection(w: RawWorker): NonNullable<RawWorker['projection']> {
+  const outcome = w.workerState === 'succeeded' || w.workerState === 'failed' ? w.workerState : w.dispatchStatus === 'dispatched' ? 'in_progress' : w.workerState
+  return { host: { kind: 'remote', id: w.server?.name }, outcome, attention: { requiresAction: outcome === 'failed' } }
+}
+
 /** One card for the newest dispatch of a task, or null when it is neither live, waiting for the owner nor finished. */
 // fallow-ignore-next-line complexity
 function cardOf(w: RawWorker, read: Read): BoardCard | null {
   const task = read.tasks.find((t) => t.id === w.taskId)
-  const { projection: p } = w
+  const p = w.projection ?? remoteProjection(w)
   const gate = read.gates.find((g) => g.status === 'pending' && (g.taskId ?? g.task_id) === w.taskId)
   const needs = !!gate || (!!p.attention?.requiresAction && task?.status !== 'completed')
   const working = p.outcome === 'in_progress' && w.terminalState !== 'released'
@@ -170,7 +178,7 @@ function cardOf(w: RawWorker, read: Read): BoardCard | null {
     agent: cap(p.provider?.id ?? 'agent') + (p.provider?.model ? ' · ' + p.provider.model : ''),
     state: needs ? 'needs' : working ? (p.liveness?.verdict === 'live' ? 'working' : 'idle') : 'done',
     since: stamp(gate?.created_at ?? (done ? task?.completed_at : task?.created_at)),
-    question: gate ? gate.question ?? 'Entscheidung offen' : needs ? 'Worker braucht Aufmerksamkeit' : null,
+    question: gate ? gate.question ?? 'Entscheidung offen' : needs ? (p.outcome === 'failed' ? 'Worker fehlgeschlagen' : 'Worker braucht Aufmerksamkeit') : null,
     ...phase(pr), ...(!pr && (!read.prs || read.prs.length >= PR_LIMIT) ? { detail: 'PR unbekannt' } : {}), terminal: local ? w.agentTerminalHandle ?? null : null, pr: pr ? { number: pr.number, url: pr.url } : null
   }
 }
@@ -199,6 +207,7 @@ async function allWorkers(id: string, env: string[]): Promise<RawWorker[]> {
   const seen = new Set<string>()
   for (let page = 0; page < WORKER_PAGES; page++) {
     const answer = await orca<{ workers: RawWorker[]; nextCursor?: string | null; truncated?: boolean; hasMore?: boolean }>(['orchestration', 'worker-list', '--run', id, '--include-remote', '--full', '--limit', '100', ...(cursor ? ['--cursor', cursor] : []), ...env])
+    if (!Array.isArray(answer?.workers)) throw new Error('Orca liefert keine Worker-Liste. Bitte Orca aktualisieren.')
     workers.push(...answer.workers)
     const next = answer.nextCursor
     // Every page must be whole: a cut page is not read, and the list ends only on a page that reports nothing more.
