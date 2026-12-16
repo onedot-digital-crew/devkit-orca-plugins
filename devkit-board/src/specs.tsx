@@ -1,7 +1,7 @@
 // The Board’s Specs section: every spec with its state, Start for a ready one, answers for the coordinator's
 // open questions. Kit components only, so Orca draws it in its own theme at any sidebar width.
-import { atom, Badge, Box, Button, Callout, Collapsible, EmptyState, host, List, ListItem, plugin, RadioGroup, read, RelativeTime, Row, set, Skeleton, Spinner, Stack, Text, type PanelContext } from 'orca'
-import { ListGroup } from './section'
+import { atom, Badge, Box, Button, Callout, Collapsible, EmptyState, host, ListItem, plugin, RadioGroup, read, RelativeTime, Row, set, Skeleton, Spinner, Stack, Text, type PanelContext } from 'orca'
+import { BoardGroup } from './section'
 import type { SpecGate, SpecGroup, SpecRow, SpecsAction, SpecsView } from './specs-protocol'
 
 const view = atom<SpecsView | null>(null)
@@ -92,8 +92,8 @@ export function setupSpecs(ctx: PanelContext): void {
 }
 
 const GROUPS: { id: SpecGroup; title: string }[] = [
-  { id: 'running', title: 'In Arbeit' }, { id: 'ready', title: 'Startklar' },
-  { id: 'blocked', title: 'Blockiert' }, { id: 'planned', title: 'Geplant' }, { id: 'done', title: 'Erledigt' }
+  { id: 'blocked', title: 'Blockiert' }, { id: 'running', title: 'In Arbeit' }, { id: 'ready', title: 'Startklar' },
+  { id: 'planned', title: 'Geplant' }, { id: 'done', title: 'Erledigt' }
 ]
 
 function Confirm({ id, label, disabled, onPress }: { id: string; label: string; disabled: boolean; onPress: () => void }) {
@@ -101,8 +101,8 @@ function Confirm({ id, label, disabled, onPress }: { id: string; label: string; 
   return (
     <Row gap="xs" wrap align="center">
       {read(busy) === id ? <Spinner label={label + ' läuft'} labelHidden /> : null}
-      <Button size="xs" tone="accent" variant={confirming ? 'solid' : 'outline'} disabled={disabled} onPress={onPress}>{confirming ? 'Bestätigen: ' + label : label}</Button>
-      {confirming ? <Button size="xs" variant="ghost" onPress={() => set(asking, null)}>Abbrechen</Button> : null}
+      <Button size="xs" tone="accent" variant={confirming ? 'solid' : 'outline'} tooltip={confirming ? 'Führt die Aktion aus' : 'Fragt vor der Ausführung nach'} disabled={disabled} onPress={onPress}>{confirming ? 'Bestätigen: ' + label : label}</Button>
+      {confirming ? <Button size="xs" variant="ghost" tooltip="Bricht die Aktion ab" onPress={() => set(asking, null)}>Abbrechen</Button> : null}
     </Row>
   )
 }
@@ -115,7 +115,7 @@ function Decision({ gate, working }: { gate: SpecGate; working: boolean }) {
   const selected = gate.options.find((option) => read(asking) === key + option)
   return (
     <Stack gap="sm">
-      <Text size="sm">{gate.question}</Text>
+      <Callout tone="warning"><Text size="sm">{gate.question}</Text></Callout>
       {workspaceId && gate.options.length ? (
         <RadioGroup label={gate.question} labelHidden orientation="vertical" disabled={disabled}
           options={gate.options.map((label) => ({ label, value: label }))}
@@ -123,8 +123,8 @@ function Decision({ gate, working }: { gate: SpecGate; working: boolean }) {
       ) : <Text size="xs" muted>Bitte im Chat antworten.</Text>}
       {workspaceId && selected ? (
         <Row gap="xs" wrap>
-          <Button size="sm" tone="accent" variant="solid" disabled={disabled} onPress={() => void answer(workspaceId, gate.id, selected)}>Antwort senden</Button>
-          <Button size="sm" variant="ghost" onPress={() => set(asking, null)}>Abbrechen</Button>
+          <Button size="sm" tone="accent" variant="solid" tooltip="Sendet die Antwort an den Coordinator" disabled={disabled} onPress={() => void answer(workspaceId, gate.id, selected)}>Antwort senden</Button>
+          <Button size="sm" variant="ghost" tooltip="Verwirft die Auswahl" onPress={() => set(asking, null)}>Abbrechen</Button>
         </Row>
       ) : read(busy)?.startsWith(key) ? <Spinner label="Antwort wird gesendet" /> : null}
     </Stack>
@@ -165,7 +165,6 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
   const workspaceId = read(view)?.workspaceId
   const title = row.id ? row.id + ' · ' + row.title : row.title
   const key = row.id || row.gates[0]?.id || row.title
-  const blocked = row.group === 'blocked'
   return (
     <Stack gap="xs">
       <Box direction="row" align="start" gap="xs">
@@ -176,7 +175,6 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
       }}>
         <Stack gap="sm">
           {row.summary ? <Text size="sm">{row.summary}</Text> : null}
-          {!blocked ? <SpecMeta row={row} /> : null}
           {row.gates.map((gate) => <Decision key={gate.id} gate={gate} working={working} />)}
           <Row gap="xs" wrap align="center">
             {workspaceId && row.terminal ? <Button size="xs" icon="terminal" tooltip="Zeigt das Terminal dieser Spec" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
@@ -186,9 +184,9 @@ function Spec({ row, working }: { row: SpecRow; working: boolean }) {
         </Stack>
       </Collapsible>
         </Box>
-        {workspaceId && row.file ? <Button size="xs" icon="file" variant="ghost" tooltip="Öffnet die Spec-Datei" onPress={() => openSpec(workspaceId, row.id)}>Öffnen</Button> : null}
+        {workspaceId && row.file ? <Button size="xs" icon="file" variant="outline" tooltip="Öffnet die Spec-Datei" onPress={() => openSpec(workspaceId, row.id)}>Öffnen</Button> : null}
       </Box>
-      {blocked ? <SpecMeta row={row} /> : null}
+      <SpecMeta row={row} />
     </Stack>
   )
 }
@@ -229,7 +227,7 @@ export function Decisions() {
           </Stack>
         </Callout>
       ))}
-      {failed ? <Callout tone="danger" title="Specs nicht lesbar"><Text size="sm">{failed}</Text></Callout> : null}
+      {failed ? <Callout tone={v ? 'warning' : 'danger'} title="Specs nicht lesbar"><Text size="sm">{failed}</Text></Callout> : null}
       {v?.error ? <Callout tone="warning"><Text size="sm">{v.error}</Text></Callout> : null}
       <SkippedSpecs />
       {!v && !failed ? <Skeleton lines={4} label="Specs werden geladen" /> : null}
@@ -240,6 +238,8 @@ export function Decisions() {
 
 const GROUP_TONE = { needs: 'warning', running: 'accent', ready: 'success', blocked: 'warning', planned: 'neutral', done: 'success' } as const
 
+const SPEC_ICON = { needs: 'bell', running: 'play', ready: 'check', blocked: 'error', planned: 'info', done: 'check' } as const
+
 function Group({ id, title, matches, searching }: { id: SpecGroup; title: string; matches?: SpecRow[]; searching?: boolean }) {
   const v = read(view)
   const rows = (matches ?? v?.rows ?? []).filter((r) => r.group === id)
@@ -247,19 +247,14 @@ function Group({ id, title, matches, searching }: { id: SpecGroup; title: string
   const total = !searching && id === 'done' ? v?.doneCount ?? rows.length : rows.length
   const tone = id === 'blocked' && rows.some((r) => r.badge.tone === 'danger') ? 'danger' : GROUP_TONE[id]
   const renderRows = (limit: number) => rows.slice(0, limit).map((r) => (
-    <ListItem key={r.id || r.gates[0]?.id || r.title}>
+    <ListItem key={r.id || r.gates[0]?.id || r.title} icon={SPEC_ICON[id]}>
       <Spec row={r} working={read(busy) !== null} />
     </ListItem>
   ))
-  if (id === 'needs') return (
-    <Stack gap="xs">
-      <Row align="center" gap="sm"><Text size="sm" weight="medium">{title}</Text><Badge tone={tone}>{total}</Badge></Row>
-      <List label={title}>{renderRows(total)}</List>
-    </Stack>
-  )
   return (
-    <ListGroup id={searching ? 'search:' + id : id} title={title} count={rows.length} total={total} tone={tone}
-      initial={searching || id === 'running' || (id === 'ready' && rows.length <= 3)} renderRows={renderRows} />
+    <BoardGroup id={searching ? 'search:' + id : id} title={title} count={rows.length} total={total} tone={tone}
+      initial={searching || id !== 'done'} renderRows={renderRows}
+      renderFooter={total > rows.length ? (limit) => <Text size="xs" muted>Zuletzt erledigt · {limit} von {total}</Text> : undefined} />
   )
 }
 
@@ -276,10 +271,11 @@ export function matchingSpecs(query: string) {
 export function Specs({ rows, searching }: { rows: SpecRow[]; searching: boolean }) {
   const v = read(view)
   if (noWorkspace()) return <EmptyState icon="folder" title="Arbeitsbereich öffnen" description="Hier erscheinen die Specs, Agenten und Pull Requests deines Projekts." />
-  if (!v || !rows.length) return null
+  if (!v) return null
+  if (!rows.length) return !searching && !v.rows.length && !v.error && !read(failure)
+    ? <EmptyState icon="file" title="Keine Specs" description="In diesem Projekt gibt es noch keine Specs." /> : null
   return (
-    <Stack gap="none">
-      <Box padding="xs"><Text size="xs" muted weight="medium">Specs</Text></Box>
+    <Stack gap="md">
       {GROUPS.filter(({ id }) => rows.some((r) => r.group === id)).map(({ id, title }) => <Group key={id} id={id} title={title} matches={rows} searching={searching} />)}
     </Stack>
   )

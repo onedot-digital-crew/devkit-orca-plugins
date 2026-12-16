@@ -1,4 +1,4 @@
-import { atom, Box, Button, Collapsible, List, read, set, type Tone, Separator, Stack, Text, type OrcaNode } from 'orca'
+import { atom, Badge, Box, Button, Collapsible, List, Row, read, set, type Tone, Separator, Stack, Text, type OrcaNode } from 'orca'
 
 const flat = (n: OrcaNode): OrcaNode[] => (Array.isArray(n) ? n.flatMap(flat) : n === null || n === undefined || typeof n === 'boolean' ? [] : [n])
 
@@ -28,6 +28,33 @@ export function resetGroups() {
   set(opened, {})
 }
 
+export function BoardGroup({ id, title, count, total = count, tone, initial, unbounded, renderRows, renderFooter }: BoardGroupProps) {
+  if (!count) return null
+  const more = read(expanded)[id]
+  const limit = more || unbounded ? count : Math.min(count, 5)
+  const content = (
+    <Stack gap="xs">
+      <List label={title}>{renderRows(limit)}</List>
+      {!unbounded && count > 5 ? (
+        <Button size="xs" variant="ghost" tooltip="Ändert die Anzahl sichtbarer Einträge" onPress={() => set(expanded, { ...read(expanded), [id]: !more })}>
+          {more ? 'Weniger anzeigen' : (count - 5) + ' weitere anzeigen'}
+        </Button>
+      ) : null}
+      {renderFooter?.(limit)}
+    </Stack>
+  )
+  if (initial === false) return (
+    <Collapsible title={title + ' · ' + total} open={read(opened)[id] ?? false}
+      onChange={(value) => set(opened, { ...read(opened), [id]: value })}>{content}</Collapsible>
+  )
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center"><Text weight="semibold">{title}</Text><Badge tone={tone}>{total}</Badge></Row>
+      {content}
+    </Stack>
+  )
+}
+
 type GroupProps = {
   id: string
   title: string
@@ -38,14 +65,16 @@ type GroupProps = {
   renderRows: (limit: number) => OrcaNode
 }
 
-export function ListGroup({ id, title, count, total = count, tone, initial = true, renderRows }: GroupProps) {
+type BoardGroupProps = GroupProps & { unbounded?: boolean; renderFooter?: (limit: number) => OrcaNode }
+
+export function ListGroup({ id, title, count, tone, initial = true, renderRows }: Omit<GroupProps, 'total'>) {
   const more = read(expanded)[id]
   const limit = more ? count : Math.min(count, preview)
   return (
     <Box direction="row" gap="sm" align="start" paddingX="xs">
       {tone ? <Box height={36} justify="center"><Text size="xs" muted={tone === 'neutral'} tone={tone}>●</Text></Box> : null}
       <Box grow minWidth={0}>
-        <Collapsible title={title + ' · ' + total} open={read(opened)[id] ?? initial}
+        <Collapsible title={title + ' · ' + count} open={read(opened)[id] ?? initial}
           onChange={(value) => set(opened, { ...read(opened), [id]: value })}>
           <List label={title}>{renderRows(limit)}</List>
           {count > preview ? (
@@ -53,7 +82,6 @@ export function ListGroup({ id, title, count, total = count, tone, initial = tru
               {more ? 'Weniger anzeigen' : 'Mehr anzeigen (' + (count - preview) + ')'}
             </Button>
           ) : null}
-          {total > count ? <Text size="xs" muted>Zuletzt erledigt · {limit} von {total}</Text> : null}
         </Collapsible>
       </Box>
     </Box>

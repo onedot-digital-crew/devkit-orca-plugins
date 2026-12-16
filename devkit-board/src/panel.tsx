@@ -1,13 +1,13 @@
 // The devkit Board: the coordinator Run, Specs, Issues and Setup as Orca's own components. Orca draws it with its own font and
 // theme tokens; there is no CSS of ours. Patterns: orca-community-plugins (MIT), commit 4bbd05a6be.
 import {
-  atom, Badge, Box, Button, Callout, Collapsible, EmptyState, Grid, Heading, Row, host, IconButton, Input, List, ListItem, on, plugin, read, Select, set,
+  atom, Badge, Box, Button, Callout, EmptyState, Heading, Row, host, IconButton, Input, List, ListItem, on, plugin, read, Select, set,
   Skeleton, Spinner, Stack, Switch, Tab, Tabs, Text, type IconName, type OrcaNode, type PanelContext, type Press, type Tone
 } from 'orca'
 import { Issues, loadIssues, resetIssues } from './issues'
-import { resetGroups, Section } from './section'
+import { BoardGroup, resetGroups, Section } from './section'
 import { Decisions, Specs, matchingSpecs, noWorkspace, setupSpecs, load as loadSpecs, resetSpecs } from './specs'
-import type { BoardCard, BoardProject, BoardRun, BoardRunView, BoardSettings, BoardStatus, BoardModelChoice, ModelCatalog, ModelChoice, ModelOverride, ModelTier, Snapshot } from './protocol'
+import { sourceLabel, type BoardCard, type BoardProject, type BoardRun, type BoardRunView, type BoardSettings, type BoardStatus, type BoardModelChoice, type DevkitRuntime, type DevkitSettings, type DevkitSwitch, type DevkitWrite, type ModelCatalog, type ModelChoice, type ModelOverride, type ModelTier, type Snapshot } from './protocol'
 
 // Each atom keeps its last good answer; a failed reload shows a Callout above it and never clears it.
 const status = atom<BoardStatus | null>(null)
@@ -28,6 +28,12 @@ const settings = atom<BoardSettings | null>(null)
 /** The CLI's error line under each settings row that refused a write, by setting name. */
 const rowErrors = atom<Record<string, string>>({})
 const saving = atom<{ name: string; value: string } | null>(null)
+/** The devkit settings of the active project (`devkit settings show`), the scope the rows edit, and each row's last save answer. */
+const devkitView = atom<{ error: string | null; workspaceId: string | null; settings: DevkitSettings | null } | null>(null)
+const devkitScope = atom<'global' | 'repo'>('global')
+const devkitHelp = atom<string | null>(null)
+const devkitNotes = atom<Record<string, { ok: boolean; overridden: boolean; text: string }>>({})
+const devkitSaving = atom<string | null>(null)
 const busy = atom<string | null>(null)
 const note = atom<string | null>(null)
 /** The open page: the Board itself, or a sub-page a settings row leads to. */
@@ -37,7 +43,7 @@ const text = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 // Each section loads alone. Reads can overlap: an answer older than the one shown (an error counts)
 // is dropped, so a slow read never wins late and a newer one never discards an earlier answer.
-const seq = { status: [0, 0], project: [0, 0], settings: [0, 0], catalog: [0, 0] }
+const seq = { status: [0, 0], project: [0, 0], settings: [0, 0], catalog: [0, 0], devkit: [0, 0] }
 const latest = (kind: keyof typeof seq) => {
   const n = ++seq[kind][0]
   return <A extends unknown[]>(apply: (...args: A) => void) => (...args: A) => {
@@ -87,6 +93,32 @@ const loadSettings = () => {
     fresh((e: unknown) => set(settings, { error: text(e), values: {}, configuredValues: {}, errors: {} }))
   )
 }
+const loadDevkit = () => {
+  const fresh = latest('devkit')
+  return plugin.request('board.devkit', {}).then(
+    // A failed reload, rejected or answered with an error, keeps the last good rows and says so above them.
+    fresh((v: { error: string | null; workspaceId: string | null; settings: DevkitSettings | null }) => { const last = read(devkitView); set(devkitView, v.error && !v.settings && last?.settings ? { ...last, error: v.error } : v) }),
+    fresh((e: unknown) => { const last = read(devkitView); set(devkitView, { error: text(e), workspaceId: last?.workspaceId ?? null, settings: last?.settings ?? null }) })
+  )
+}
+
+/** Saves one devkit setting and shows its answer under the row: saved, failed with the reason, or saved but overridden. */
+async function saveDevkit(id: string, write: Omit<DevkitWrite, 'workspaceId'>): Promise<void> {
+  const shown = read(devkitView)
+  if (read(devkitSaving) || !shown) return
+  const origin = generation
+  set(devkitSaving, id)
+  const answer = await plugin.request('board.devkit.set', { ...write, workspaceId: shown.workspaceId })
+    .catch((e: unknown) => ({ ok: false, overridden: false, message: text(e), settings: null }))
+  set(devkitSaving, null)
+  if (origin !== generation) return void loadDevkit()
+  set(devkitNotes, { ...read(devkitNotes), [id]: { ok: answer.ok, overridden: !!answer.overridden, text: answer.message } })
+  if (answer.settings) {
+    seq.devkit[1] = ++seq.devkit[0]
+    set(devkitView, { error: null, workspaceId: shown.workspaceId, settings: answer.settings })
+  } else if (answer.ok) void loadDevkit()
+}
+
 // A pending read predates the write. Replace it so unrelated changes still arrive.
 function refreshAfterWrite() {
   if (seq.settings[1] === seq.settings[0]) return
@@ -99,6 +131,7 @@ const loadRest = () => {
   return Promise.allSettled([
     loadRun(),
     loadSettings(),
+    loadDevkit(),
     plugin.request('board.project').then(freshProject((p: BoardProject) => (set(projectInfo, p), set(projectError, null))), freshProject((e: unknown) => set(projectError, text(e))))
   ])
 }
@@ -206,6 +239,10 @@ export function setup(ctx: PanelContext): void {
     set(note, null)
     set(rowErrors, {})
     set(saving, null)
+    set(devkitView, null)
+    set(devkitNotes, {})
+    set(devkitHelp, null)
+    set(devkitScope, 'global')
     set(page, 'board')
     set(query, '')
     resetGroups()
@@ -335,14 +372,9 @@ function shownRun(): { run: BoardRun | null; at: number | null; stale: boolean }
 function Phases({ card }: { card: BoardCard }) {
   const active: Tone = card.state === 'needs' ? 'warning' : 'accent'
   return (
-    <Stack gap="xs">
-      <Grid columns={4} gap="xs">
-        {PHASES.map((name, i) => <Box key={name} height={4} radius="full" {...(i > card.phase ? { background: 'muted' } : { background: i < card.phase ? 'success' : active, border: i < card.phase ? 'success' : active })} />)}
-      </Grid>
-      <Grid columns={4} gap="xs">
-        {PHASES.map((name, i) => <Text key={name} size="xs" muted={i !== card.phase} weight={i === card.phase ? 'semibold' : 'regular'}>{i === card.phase && card.detail ? card.detail : name}</Text>)}
-      </Grid>
-    </Stack>
+    <Row gap="xs" wrap>
+      {PHASES.map((name, i) => <Badge key={name} tone={i < card.phase ? 'success' : i === card.phase ? active : 'neutral'}>{i === card.phase && card.detail ? card.detail : name}</Badge>)}
+    </Row>
   )
 }
 
@@ -352,7 +384,7 @@ const STATE_WORD: Record<BoardCard['state'], string> = { needs: 'wartet seit ', 
 function WorkerCard({ card }: { card: BoardCard }) {
   const needs = card.state === 'needs'
   return (
-    <Box border={needs ? 'warning' : true} radius="lg" background="card" padding="sm">
+    <Box border={needs ? 'warning' : true} radius="md" background="card" padding="sm">
       <Stack gap="sm">
         <Box direction="row" align="start" justify="between" gap="sm">
           <Box grow minWidth={0}><Text weight="semibold" truncate>{card.title}</Text></Box>
@@ -362,7 +394,7 @@ function WorkerCard({ card }: { card: BoardCard }) {
         {card.question ? <Callout tone="warning"><Text size="sm">{card.question}</Text></Callout> : null}
         <Phases card={card} />
         {card.terminal || card.pr ? (
-          <Row gap="xs" wrap>
+          <Row gap="xs" justify="end" wrap>
             {card.terminal ? <Button size="xs" variant="outline" icon="terminal" tooltip="Zeigt das Terminal dieses Workers" onPress={() => void open(card.terminal ?? '')}>Terminal</Button> : null}
             {card.pr ? <Button size="xs" variant="outline" icon="branch" tooltip="Öffnet den Pull Request auf GitHub" onPress={() => void browse(card.pr?.url ?? '')}>{'PR #' + card.pr.number}</Button> : null}
           </Row>
@@ -378,50 +410,47 @@ function Counters({ cards, merged, stale }: { cards: BoardCard[]; merged: number
     [count((c) => c.state === 'working'), 'arbeiten', 'accent'], [count((c) => c.state === 'needs'), 'braucht dich', 'warning'],
     [count((c) => c.state !== 'done' && c.phase === 1), 'im Review', 'neutral'], [merged, 'gemergt', 'success']
   ]
+  const visible = tiles.filter(([n]) => n > 0)
+  if (!visible.length) return null
   return (
-    <Grid columns={4} gap="xs">
-      {tiles.map(([n, label, tone]) => (
-        <Box key={label} background="muted" radius="md" padding="xs">
-          <Text weight="semibold" tone={stale ? undefined : tone} muted={stale}>{String(n)}</Text>
-          <Text size="xs" muted>{label}</Text>
-        </Box>
-      ))}
-    </Grid>
+    <Row gap="xs" wrap>
+      {visible.map(([n, label, tone]) => <Badge key={label} tone={stale ? 'neutral' : tone}>{n + ' ' + label}</Badge>)}
+    </Row>
   )
 }
 
 // fallow-ignore-next-line complexity
-function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: boolean; risk: string | null }) {
+function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: boolean; risk: boolean }) {
   const holder = run?.holder
   const pending = read(starting) || !!run?.starting
   const projectName = read(projectInfo)?.project || read(projectInfo)?.name
   return (
-    <Box border radius="lg" background="card" padding="sm">
+    <Box border radius="md" background="card" padding="sm">
       <Stack gap="sm">
         {holder ? (
           <Box direction="row" align="center" justify="between" gap="sm">
             <Stack gap="none">
-              <Row gap="xs" align="center"><Text tone="success">●</Text><Text weight="semibold">Coordinator läuft</Text></Row>
+              <Text weight="semibold">Coordinator läuft</Text>
               <Text size="xs" muted>{[holder.host, holder.agent, holder.since ? 'seit ' + since(holder.since) : ''].filter(Boolean).join(' · ')}</Text>
             </Stack>
-            {holder.terminal ? <Button size="sm" variant="outline" icon="terminal" tooltip="Zeigt das Terminal des Coordinators" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button> : null}
+            <Badge tone={stale ? 'neutral' : 'accent'}>{stale ? 'Veraltet' : 'Aktiv'}</Badge>
           </Box>
         ) : (
           <Stack gap="sm">
             <Text weight="semibold">{pending ? 'Coordinator startet …' : 'Kein Coordinator aktiv'}</Text>
-            {risk ? <Callout tone="warning" title="Risiko"><Text size="sm">{risk}</Text></Callout> : (
+            {risk ? null : (
               <Stack gap="sm">
-                <Text size="sm" muted>{(projectName ? 'Für ' + projectName : 'Für dieses Projekt') + ' läuft gerade kein Coordinator. Er arbeitet die bereiten Specs und Issues ab und startet die Worker.'}</Text>
-                <Box direction="row" align="center" gap="sm">
+                {projectName ? <Text size="sm" muted>{projectName}</Text> : null}
+                <Row justify="end" align="center" gap="sm" wrap>
                   <Button tone="accent" variant="solid" icon="play" tooltip="Startet den Coordinator für dieses Projekt" disabled={pending || stale || !read(runView)?.workspaceId} onPress={() => void startCoordinator()}>Coordinator starten</Button>
                   {pending ? <Spinner label="Coordinator startet" /> : null}
-                </Box>
-                <Text size="xs" muted>Startet einen neuen Tab mit /coordinate und dem Modell aus den devkit-Einstellungen.</Text>
+                </Row>
               </Stack>
             )}
           </Stack>
         )}
         {run ? <Counters cards={run.cards} merged={run.merged} stale={stale} /> : null}
+        {holder?.terminal ? <Row justify="end"><Button size="xs" variant="outline" icon="terminal" tooltip="Zeigt das Terminal des Coordinators" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button></Row> : null}
       </Stack>
     </Box>
   )
@@ -437,18 +466,15 @@ function Overview() {
   const cards = run?.cards ?? []
   const group = (title: string, state: BoardCard['state']) => {
     const rows = cards.filter((c) => c.state === state)
-    return rows.length ? (
-      <Stack key={state} gap="sm">
-        <Text size="xs" muted weight="medium">{title + ' · ' + rows.length}</Text>
-        {rows.map((card) => <WorkerCard key={card.key} card={card} />)}
-      </Stack>
-    ) : null
+    return <BoardGroup id={'overview:' + state} title={title} count={rows.length} tone={state === 'needs' ? 'warning' : 'accent'} unbounded={state === 'needs'}
+      renderRows={(limit) => rows.slice(0, limit).map((card) => <ListItem key={card.key}><WorkerCard card={card} /></ListItem>)} />
   }
   const risk = error?.startsWith('Mehrere Koordinator-Runs') ? error : null
   const quiet = cards.filter((c) => c.state === 'done' || c.state === 'idle')
   return (
     <Stack gap="md">
       {view?.note ? <Text size="xs" tone="warning">{view.note}</Text> : null}
+      {risk ? <Callout tone="warning" title="Risiko"><Text size="sm">{risk}</Text></Callout> : null}
       {error && !risk ? <Callout tone={run ? 'warning' : 'danger'} title="Orca konnte nicht gelesen werden"><Text size="sm">{error}</Text></Callout> : null}
       {!run && !error ? (
         <Stack gap="md">
@@ -456,17 +482,13 @@ function Overview() {
           <Skeleton shape="block" lines={5} label="Worker werden gelesen" />
         </Stack>
       ) : null}
-      {run || error ? <CoordinatorCard run={run} stale={stale || !!error} risk={risk} /> : null}
-      {run && !cards.length ? <EmptyState icon="agent" title="Keine Worker im Run" /> : null}
       {group('Braucht dich', 'needs')}
+      {run || error ? <CoordinatorCard run={run} stale={stale || !!error} risk={!!risk} /> : null}
+      {run && !cards.length ? <EmptyState icon="agent" title="Keine Worker im Run" description="Aktive Worker erscheinen hier." /> : null}
       {group('Arbeiten', 'working')}
-      {quiet.length ? (
-        <Collapsible title={'Fertig oder ruhig · ' + quiet.length}>
-          <List label="Fertig oder ruhig">
-            {quiet.map((c) => <ListItem key={c.key} title={c.title} description={c.since ? STATE_WORD[c.state] + since(c.since) : c.agent} />)}
-          </List>
-        </Collapsible>
-      ) : null}
+      <BoardGroup id="overview:quiet" title="Fertig oder ruhig" count={quiet.length} initial={false}
+        renderRows={(limit) => quiet.slice(0, limit).map((c) => <ListItem key={c.key} icon={c.state === 'done' ? 'check' : 'info'} title={c.title}
+          description={c.since ? STATE_WORD[c.state] + since(c.since) : c.agent} />)} />
     </Stack>
   )
 }
@@ -651,6 +673,110 @@ function modelSummary(s: BoardStatus) {
   return [cli && cli + ' in CLI', saved && saved + ' nur im Board', unreadable && 'Nicht vollständig lesbar'].filter(Boolean).join(' · ') || 'Auto'
 }
 
+
+/** The last answer of a save under its row, and the value in force when it differs from the one the row shows. */
+function RowNote({ id, shown, effective, shadowed = false }: { id: string; shown: string | null; effective: DevkitRuntime['effective']; shadowed?: boolean }) {
+  const n = read(devkitNotes)[id]
+  return (
+    <Stack gap="none">
+      {n ? <Callout tone={!n.ok ? 'danger' : n.overridden ? 'warning' : 'success'}><Text size="sm">{n.text}</Text></Callout> : null}
+      {(shadowed || effective.value !== shown) && !n?.overridden ? <Text size="xs" muted>{(shadowed ? 'Überschrieben: wirksam ist ' : 'Wirksam: ') + (effective.value ?? 'Standard') + ' (' + sourceLabel(effective) + ')'}</Text> : null}
+    </Stack>
+  )
+}
+
+const SECONDS = ['300', '900', '1800', '3600']
+
+/** Pattern 1 and 3 of PATTERNS.md: a card with the group name and its count. */
+function SettingsGroup({ title, count, children }: { title: string; count: number; children: OrcaNode }) {
+  return (
+    <Box border radius="md" padding="sm" gap="sm" background="card">
+      <Row justify="between"><Text weight="semibold">{title}</Text><Badge>{count}</Badge></Row>
+      {children}
+    </Box>
+  )
+}
+
+function SettingsHelp({ id, label, help }: { id: string; label: string; help: string }) {
+  return <IconButton icon="info" label={'Hilfe: ' + label} tooltip={help} size="xs" variant="ghost"
+    onPress={() => set(devkitHelp, read(devkitHelp) === id ? null : id)} />
+}
+
+function DevkitSwitchRow({ row, scope, repo, disabled }: { row: DevkitSwitch; scope: 'global' | 'repo'; repo: string | null; disabled: boolean }) {
+  const [on] = row.set.split(' ')
+  const off = on === '0' ? '1' : '0'
+  const own = row.settings[scope]
+  const shown = row.config[scope] ?? own
+  const write = (value: string | null) => void saveDevkit(row.env, { name: row.env, value, repo: scope === 'repo' ? repo : null })
+  const seconds = row.env.endsWith('_SECS')
+  const options = [{ value: ':default', label: 'Standard (' + row.set.split(' ')[0] + ' s)' }, ...[...SECONDS, ...(shown && !SECONDS.includes(shown) ? [shown] : [])].map((v) => ({ value: v, label: v + ' s' }))]
+  return (
+    <Box key={row.env} padding="sm" gap="xs">
+      <Box direction="row" align="center" gap="xs">
+        <Box grow minWidth={0}>
+          {row.scope === 'once' ? <Text size="sm">{row.label}</Text>
+            : seconds ? <Select label={row.label} value={shown ?? ':default'} disabled={disabled} options={options} onChange={(v) => write(v === ':default' ? null : v)} />
+            : <Switch label={row.label} checked={shown === on} disabled={disabled} onChange={(v) => write(v ? on : off)} />}
+        </Box>
+        <SettingsHelp id={row.env} label={row.label} help={row.help} />
+        {own !== null && row.scope !== 'once' ? <Button size="xs" variant="ghost" tooltip="Entfernt den gespeicherten Wert" disabled={disabled} onPress={() => write(null)}>Zurücksetzen</Button> : null}
+      </Box>
+      {read(devkitHelp) === row.env ? <Text size="xs" muted>{row.help}</Text> : null}
+      {row.scope === 'once' ? <Text size="xs" muted>Nur pro Befehl setzbar, nicht gespeichert.</Text> : null}
+      <RowNote id={row.env} shown={row.scope === 'once' ? null : shown ?? null} effective={row.effective} shadowed={own !== null && row.config[scope] !== null} />
+    </Box>
+  )
+}
+
+const RUNTIME_OPTIONS = [{ value: 'auto', label: 'Automatisch' }, { value: 'on', label: 'An' }, { value: 'off', label: 'Aus' }]
+
+function DevkitRuntimeRow({ rt, disabled }: { rt: DevkitRuntime; disabled: boolean }) {
+  const id = 'runtime:' + rt.name
+  return (
+    <Box key={rt.name} padding="sm" gap="xs">
+      <Box direction="row" align="center" gap="xs">
+        <Box grow minWidth={0}>
+          <Select label={rt.label} value={rt.effective.value ?? 'auto'} disabled={disabled} options={RUNTIME_OPTIONS}
+            onChange={(value) => void saveDevkit(id, { runtime: rt.name, value })} />
+        </Box>
+        <SettingsHelp id={id} label={rt.label} help={rt.help} />
+        {rt.settings !== null ? <Button size="xs" variant="ghost" tooltip="Entfernt den gespeicherten Wert" disabled={disabled} onPress={() => void saveDevkit(id, { runtime: rt.name, value: null })}>Zurücksetzen</Button> : null}
+      </Box>
+      {read(devkitHelp) === id ? <Text size="xs" muted>{rt.help}</Text> : null}
+      <RowNote id={id} shown={rt.effective.layer === 'config' ? null : rt.effective.value} effective={rt.effective} shadowed={rt.settings !== null && rt.config !== null} />
+    </Box>
+  )
+}
+
+/** Every devkit setting from content/switches.json and content/model-runtimes.json; labels and tooltips come from there. */
+function DevkitSettingsRows() {
+  const view = read(devkitView)
+  const data = view?.settings
+  const scope = read(devkitScope)
+  // A stale list is read-only: a row could show a value that changed since the last good read.
+  const disabled = read(devkitSaving) !== null || !!view?.error
+  if (!view) return <Skeleton lines={3} label="devkit-Einstellungen werden geladen" />
+  if (!data) return <Callout tone="warning" title="devkit-Einstellungen nicht lesbar"><Text size="sm">{view.error}</Text></Callout>
+  const stale = view.error ? <Callout tone="warning" title="Stand veraltet"><Text size="sm">{view.error}</Text></Callout> : null
+  const topics = [...new Set(data.switches.map((r) => r.topic))]
+  const active = data.repo && scope === 'repo' ? 'repo' : 'global'
+  return (
+    <Stack gap="lg">
+      {stale}
+      {data.repo ? (
+        <Select label="Einstellungen gelten für" value={active} options={[{ value: 'global', label: 'Alle Projekte' }, { value: 'repo', label: data.repo }]} onChange={(v) => set(devkitScope, v === 'repo' ? 'repo' : 'global')} />
+      ) : null}
+      {topics.map((topic) => {
+        const rows = data.switches.filter((r) => r.topic === topic)
+        return <SettingsGroup key={topic} title={topic} count={rows.length}>{rows.map((row) => <DevkitSwitchRow key={row.env} row={row} scope={active} repo={data.repo} disabled={disabled} />)}</SettingsGroup>
+      })}
+      <SettingsGroup title="Laufzeiten (alle Projekte)" count={data.runtimes.length}>
+        {data.runtimes.map((rt) => <DevkitRuntimeRow key={rt.name} rt={rt} disabled={disabled} />)}
+      </SettingsGroup>
+    </Stack>
+  )
+}
+
 /** Settings rows use the Board overlay and read each saved value back. */
 function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
   const { cfg, toggle } = settingsControls(working)
@@ -666,6 +792,7 @@ function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
         <Item icon="bot" title="Modelle pro Aufgabe" help={modelSummary(s)} go onPress={() => openModels(s.workspaceId)} />
         {ready ? toggle('code-mode', 'Claude Code Mode (neue Orca-Terminals)', 'Claude arbeitet in einer Code-Umgebung statt Tool für Tool. Experimentell, Standard aus.') : null}
       </Section>
+      <DevkitSettingsRows />
       <Section title="Updates">
         <Item icon="package" title="Version" help={state} value={short(s.version)} />
         {update ? (
@@ -718,7 +845,10 @@ export default function Panel() {
       {failure ? <Callout tone="danger">{failure}</Callout> : null}
       <Tabs label="devkit" value={read(tab)} onChange={(value) => {
         set(tab, value)
-        if (value === 'setup') void loadSettings()
+        if (value === 'setup') {
+          void loadSettings()
+          void loadDevkit()
+        }
         if (value === 'issues') void loadIssues()
       }}>
         <Tab value="overview" label="Übersicht" icon="activity"><Box paddingY="sm"><Overview /></Box></Tab>

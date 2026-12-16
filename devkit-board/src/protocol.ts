@@ -69,6 +69,22 @@ export type BoardProject = { project?: string; name: string; stack: string; prov
 /** Persisted Board settings. */
 export type BoardSettings = { error: string | null; overlayError?: string; values: Record<string, string>; configuredValues: Record<string, string>; /** The error per setting that could not be read. */ errors: Record<string, string> }
 
+/** Where an effective devkit setting comes from; `scope` names the repo or global entry of a file. */
+export type DevkitEffective = { value: string | null; layer: 'env' | 'config' | 'settings' | 'default'; scope: 'repo' | 'global' }
+/** The file or layer a value comes from, for the line under a row. */
+const FILES = { env: 'Prozess-Umgebung', config: 'config.json', settings: 'settings.json', default: 'Standard' }
+export const sourceLabel = (e: DevkitEffective) =>
+  FILES[e.layer] +
+  (e.layer === 'config' || e.layer === 'settings' ? (e.scope === 'repo' ? ' (Projekt)' : ' (global)') : '')
+type Stored = { global: string | null; repo: string | null }
+/** One `content/switches.json` row with its values, as `devkit settings show` prints it. */
+export type DevkitSwitch = { env: string; label: string; help: string; topic: string; scope: string; set: string; effective: DevkitEffective; config: Stored; settings: Stored }
+/** One runtime of `content/model-runtimes.json`; `label` and `help` come from there. */
+export type DevkitRuntime = { name: string; label: string; help: string; effective: DevkitEffective; config: string | null; settings: string | null }
+export type DevkitSettings = { repo: string | null; switches: DevkitSwitch[]; runtimes: DevkitRuntime[] }
+/** `value: null` removes the key from settings.json. Without `repo` a switch is saved globally. */
+export type DevkitWrite = { name?: string; runtime?: string; repo?: string | null; value: string | null; workspaceId: string | null }
+
 declare module 'orca' {
   interface PluginPanelEvents {
     /** The worker read the Run on an agent event. */
@@ -88,6 +104,10 @@ declare module 'orca' {
     'board.settings': { output: BoardSettings }
     /** Persists one setting and returns its display value or the write error. */
     'board.setting': { input: { name: string; value: string }; output: { ok: boolean; message: string; value: string } }
+    /** The devkit settings of the active workspace's repository: every switch and runtime with its effective value and source. */
+    'board.devkit': { input: Record<string, never>; output: { error: string | null; workspaceId: string | null; settings: DevkitSettings | null } }
+    /** Saves one devkit setting into settings.json and says what happened: saved, failed, or saved but overridden. It names the workspace the rows were read for and is refused when another is active. */
+    'board.devkit.set': { input: DevkitWrite; output: { ok: boolean; overridden?: boolean; message: string; settings: DevkitSettings | null } }
     /** Shows the terminal of a card or the coordinator. */
     'board.open': { input: { terminal: string }; output: { ok: boolean; message: string } }
   }

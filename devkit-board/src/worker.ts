@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit } from './exec'
-import type { BoardModelChoice, BoardRunView, BoardStatus, ModelTier, Snapshot } from './protocol'
+import { sourceLabel, type BoardModelChoice, type BoardRunView, type BoardStatus, type DevkitEffective, type DevkitSettings, type DevkitWrite, type ModelTier, type Snapshot } from './protocol'
 import activateSpecs from './specs-worker'
 import { activeWorkspace, catalog, isLocal, launchModel, modelArgs, openTerminal, orca as cli, projectKey, readProject, readRun, RUNTIMES, TIERS } from './work'
 
@@ -191,6 +191,40 @@ function saveSetting(name: string, value: string): void {
   const setting = typeof name === 'string' && Object.hasOwn(SETTINGS, name) ? SETTINGS[name] : undefined
   if (!setting?.choices.includes(value)) throw new Error('Invalid setting or value')
   updateOverlay((overlay) => { overlay[setting.key] = value })
+}
+
+// devkit settings live in devkit's own files, so Claude, Codex and Pi read them without the Board. Labels and help come from
+// `devkit settings show`, which reads content/switches.json; the Board keeps no second list.
+const reason = (error: unknown) => String((error as { stderr?: string }).stderr || (error as Error).message || error).trim().split('\n').pop()!.slice(-300)
+
+/** The project folder devkit runs in. `expected` is the workspace the caller's rows were read for: a changed one refuses. */
+async function devkitCwd(expected?: string | null): Promise<{ cwd: string; workspaceId: string | null }> {
+  const active = await activeWorkspace()
+  const workspaceId = active?.id ?? null
+  if (expected !== undefined && expected !== workspaceId) throw new Error(changed)
+  // Without a local project the Board shows the global settings: the home is no repository.
+  return { cwd: localPath(active) ?? home(), workspaceId }
+}
+
+async function showDevkit(cwd: string): Promise<DevkitSettings> {
+  return JSON.parse(await devkit(['settings', 'show'], 30_000, cwd)) as DevkitSettings
+}
+
+// devkit settings validates the repository slug and each switch value; only argv-shaped input is screened here.
+async function writeDevkit({ name, runtime, repo, value, workspaceId }: DevkitWrite) {
+  const { cwd } = await devkitCwd(workspaceId ?? null)
+  if (runtime !== undefined ? typeof runtime !== 'string' || !/^[a-z][a-z0-9-]*$/.test(runtime) : typeof name !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(name)) throw new Error('Invalid setting')
+  if (value !== null && (typeof value !== 'string' || !/^[a-z0-9]+$/.test(value))) throw new Error('Invalid value')
+  if (repo !== undefined && repo !== null && (typeof repo !== 'string' || repo.startsWith('-'))) throw new Error('Invalid repository')
+  const target = runtime !== undefined ? ['--runtime', runtime] : [name!]
+  const args = ['settings', value === null ? 'unset' : 'set', ...target, ...(value === null ? [] : [value]), ...(repo && runtime === undefined ? ['--repo', repo] : [])]
+  const done = JSON.parse(await devkit(args, 30_000, cwd)) as { effective: DevkitEffective; overridden: boolean }
+  const now = done.effective.value ?? 'Standard'
+  let text = value === null ? `Zurückgesetzt. Wirksam: ${now} (${sourceLabel(done.effective)}).`
+    : done.overridden ? `Gespeichert, aber überschrieben: wirksam ist ${now} (${sourceLabel(done.effective)}).` : 'Gespeichert.'
+  // The write is done; a failed re-read must not turn it into "not saved".
+  const settings = await showDevkit(cwd).catch((error: unknown) => (text += ' Die Liste ließ sich nicht neu lesen: ' + reason(error), null))
+  return { text, overridden: value !== null && done.overridden, settings }
 }
 
 function boardModelChoice(choice: unknown): BoardModelChoice | undefined {
@@ -394,6 +428,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       return { ok: true, message: '', value }
     } catch (error) {
       return { ok: false, message: message(error), value: '' }
+    }
+  })
+
+  orca.panels.handle('board.devkit', async () => {
+    try {
+      const { cwd, workspaceId } = await devkitCwd()
+      return { error: null, workspaceId, settings: await showDevkit(cwd) }
+    } catch (error) {
+      return { error: reason(error), workspaceId: null, settings: null }
+    }
+  })
+
+  orca.panels.handle('board.devkit.set', async (write) => {
+    try {
+      const { text, overridden, settings } = await writeDevkit(write)
+      return { ok: true, overridden, message: text, settings }
+    } catch (error) {
+      return { ok: false, message: 'Nicht gespeichert: ' + reason(error), settings: null }
     }
   })
 
