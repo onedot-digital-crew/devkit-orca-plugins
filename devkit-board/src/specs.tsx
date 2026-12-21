@@ -1,7 +1,7 @@
 // The Board’s Specs section: every spec with its state, Start for a ready one, answers for the coordinator's
 // open questions. Kit components only, so Orca draws it in its own theme at any sidebar width.
-import { atom, Badge, Box, Button, Callout, Collapsible, EmptyState, host, ListItem, plugin, RadioGroup, read, RelativeTime, Row, set, Skeleton, Spinner, Stack, Text, type PanelContext } from 'orca'
-import { BoardGroup } from './section'
+import { atom, Badge, Box, Button, Callout, Collapsible, EmptyState, host, IconButton, ListItem, plugin, RadioGroup, read, RelativeTime, Row, set, Skeleton, Spinner, Stack, Text, type PanelContext } from 'orca'
+import { BoardGroup, Section } from './section'
 import type { SpecGate, SpecGroup, SpecRow, SpecsAction, SpecsView } from './specs-protocol'
 
 const view = atom<SpecsView | null>(null)
@@ -114,8 +114,8 @@ function Decision({ gate, working }: { gate: SpecGate; working: boolean }) {
   const key = 'answer:' + gate.id + ':'
   const selected = gate.options.find((option) => read(asking) === key + option)
   return (
-    <Stack gap="sm">
-      <Callout tone="warning"><Text size="sm">{gate.question}</Text></Callout>
+    <Box background="warning" radius="md" padding="sm" gap="sm">
+      <Text size="sm">{gate.question}</Text>
       {workspaceId && gate.options.length ? (
         <RadioGroup label={gate.question} labelHidden orientation="vertical" disabled={disabled}
           options={gate.options.map((label) => ({ label, value: label }))}
@@ -127,19 +127,19 @@ function Decision({ gate, working }: { gate: SpecGate; working: boolean }) {
           <Button size="sm" variant="ghost" tooltip="Verwirft die Auswahl" onPress={() => set(asking, null)}>Abbrechen</Button>
         </Row>
       ) : read(busy)?.startsWith(key) ? <Spinner label="Antwort wird gesendet" /> : null}
-    </Stack>
+    </Box>
   )
 }
 
+const GENERIC = ['Entscheidung', 'Bereit', 'Läuft', 'Geplant', 'Blockiert', 'Erledigt']
+const phaseBadge = (row: SpecRow) => (row.badge.label !== row.group && !GENERIC.includes(row.badge.label) ? row.badge : null)
+
 function SpecMeta({ row }: { row: SpecRow }) {
   const deps = row.badge.label.startsWith('Wartet auf ') ? [] : row.deps
-  const badge = row.badge.label !== row.group && !['Entscheidung', 'Bereit', 'Läuft', 'Geplant', 'Blockiert', 'Erledigt'].includes(row.badge.label)
-  if (!badge && !deps.length && !row.task?.createdAt) return null
+  if (!deps.length && !row.task?.createdAt) return null
   return (
     <Row gap="xs" wrap align="center">
-      {badge ? <Badge tone={row.badge.tone}>{row.badge.label}</Badge> : null}
-      {deps.length ? <Text size="xs" muted>Abhängig von</Text> : null}
-      {deps.map((d) => <Badge key={d}>{d}</Badge>)}
+      {deps.length ? <Text size="xs" muted>{'Abhängig von ' + deps.join(', ')}</Text> : null}
       {row.task?.createdAt ? <Text size="xs" muted>Gestartet <RelativeTime at={row.task.createdAt} format="short" /></Text> : null}
     </Row>
   )
@@ -156,37 +156,32 @@ function StartSpec({ id, working }: { id: string; working: boolean }) {
     <Stack gap="xs">
       {run && read(asking) === key ? <Text size="sm">{'Koordinator · ' + run}</Text> : null}
       <Confirm id={key} label={run ? 'Start' : 'Direkt starten'} disabled={working}
-        onPress={() => void act(key, () => plugin.request('specs.start', { workspaceId, id, ...(run ? { run } : { via: 'codex' as const }) }))} />
+        onPress={() => { set(detail, id); void act(key, () => plugin.request('specs.start', { workspaceId, id, ...(run ? { run } : { via: 'codex' as const }) })) }} />
     </Stack>
   )
 }
 
 function Spec({ row, working }: { row: SpecRow; working: boolean }) {
   const workspaceId = read(view)?.workspaceId
-  const title = row.id ? row.id + ' · ' + row.title : row.title
-  const key = row.id || row.gates[0]?.id || row.title
+  const badge = phaseBadge(row)
   return (
     <Stack gap="xs">
-      <Box direction="row" align="start" gap="xs">
-        <Box grow minWidth={0}>
-      <Collapsible title={title} open={read(detail) === key} onChange={(open) => {
-        set(detail, open ? key : null)
-        set(asking, null)
-      }}>
-        <Stack gap="sm">
-          {row.summary ? <Text size="sm">{row.summary}</Text> : null}
-          {row.gates.map((gate) => <Decision key={gate.id} gate={gate} working={working} />)}
-          <Row gap="xs" wrap align="center">
-            {workspaceId && row.terminal ? <Button size="xs" icon="terminal" tooltip="Zeigt das Terminal dieser Spec" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
-            {row.task?.pr ? <Button size="xs" variant="outline" icon="branch" tooltip="Öffnet den Pull Request auf GitHub" onPress={() => browse(row.task?.pr ?? '')}>Pull Request öffnen</Button> : null}
-          </Row>
-          {row.group === 'ready' ? <StartSpec id={row.id} working={working} /> : null}
-        </Stack>
-      </Collapsible>
+      <Box direction="row" align="center" gap="xs">
+        <Box grow minWidth={0} direction="row" align="center" gap="xs">
+          {row.id ? <Text size="sm" muted>{row.id}</Text> : null}
+          <Text size="sm" weight="medium" truncate>{row.title}</Text>
         </Box>
-        {workspaceId && row.file ? <Button size="xs" icon="file" variant="outline" tooltip="Öffnet die Spec-Datei" onPress={() => openSpec(workspaceId, row.id)}>Öffnen</Button> : null}
+        {badge ? <Badge tone={badge.tone}>{badge.label}</Badge> : null}
+        {workspaceId && row.file ? <IconButton icon="file" label={'Spec ' + row.id + ' öffnen'} size="xs" variant="ghost" onPress={() => openSpec(workspaceId, row.id)} /> : null}
       </Box>
+      {row.summary ? <Text size="xs" muted>{row.summary}</Text> : null}
       <SpecMeta row={row} />
+      {row.gates.map((gate) => <Decision key={gate.id} gate={gate} working={working} />)}
+      <Row gap="xs" wrap align="center">
+        {workspaceId && row.terminal ? <Button size="xs" icon="terminal" tooltip="Zeigt das Terminal dieser Spec" onPress={() => openSpec(workspaceId, row.id, row.terminal)}>Zum Terminal</Button> : null}
+        {row.task?.pr ? <Button size="xs" variant="outline" icon="branch" tooltip="Öffnet den Pull Request auf GitHub" onPress={() => browse(row.task?.pr ?? '')}>Pull Request öffnen</Button> : null}
+      </Row>
+      {row.group === 'ready' ? <StartSpec id={row.id} working={working} /> : null}
     </Stack>
   )
 }
@@ -238,22 +233,17 @@ export function Decisions() {
 
 const GROUP_TONE = { needs: 'warning', running: 'accent', ready: 'success', blocked: 'warning', planned: 'neutral', done: 'success' } as const
 
-const SPEC_ICON = { needs: 'bell', running: 'play', ready: 'check', blocked: 'error', planned: 'info', done: 'check' } as const
-
 function Group({ id, title, matches, searching }: { id: SpecGroup; title: string; matches?: SpecRow[]; searching?: boolean }) {
   const v = read(view)
   const rows = (matches ?? v?.rows ?? []).filter((r) => r.group === id)
   if (!rows.length) return null
   const total = !searching && id === 'done' ? v?.doneCount ?? rows.length : rows.length
   const tone = id === 'blocked' && rows.some((r) => r.badge.tone === 'danger') ? 'danger' : GROUP_TONE[id]
-  const renderRows = (limit: number) => rows.slice(0, limit).map((r) => (
-    <ListItem key={r.id || r.gates[0]?.id || r.title} icon={SPEC_ICON[id]}>
-      <Spec row={r} working={read(busy) !== null} />
-    </ListItem>
-  ))
+  const item = (r: SpecRow) => <Spec key={r.id || r.gates[0]?.id || r.title} row={r} working={read(busy) !== null} />
+  if (searching || id !== 'done') return <Section title={title + ' · ' + total} tone={tone}>{rows.map(item)}</Section>
   return (
-    <BoardGroup id={searching ? 'search:' + id : id} title={title} count={rows.length} total={total} tone={tone}
-      initial={searching || id !== 'done'} renderRows={renderRows}
+    <BoardGroup id={id} title={title} count={rows.length} total={total} tone={tone} initial={false}
+      renderRows={(limit) => rows.slice(0, limit).map((r) => <ListItem key={r.id || r.title}>{item(r)}</ListItem>)}
       renderFooter={total > rows.length ? (limit) => <Text size="xs" muted>Zuletzt erledigt · {limit} von {total}</Text> : undefined} />
   )
 }

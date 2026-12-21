@@ -63,8 +63,11 @@ const browse = (url: string) => {
 const clusters = (issue: IssueRow) => issue.labels.filter((l) => l.startsWith('cluster:'))
 // The triage state labels (skill triage) sort issues into groups; every other label is a filter chip.
 // wontfix stays a visible chip: it is a triage decision the owner must see.
+/** Label tones as in the Pen reference: bug red, friction amber, cluster blue, everything else neutral. */
+const labelTone = (l: string): Tone | undefined => (l === 'bug' || l === 'wontfix' ? 'danger' : l === 'friction' ? 'warning' : l.startsWith('cluster:') ? 'accent' : undefined)
 const states = ['ready-for-agent', 'ready-for-human', 'needs-info', 'needs-triage']
 const chips = (issue: IssueRow) => issue.labels.filter((l) => !states.includes(l) && !l.startsWith('cluster:'))
+const GROUP_TONE: Record<Group, Tone> = { needs: 'warning', running: 'accent', ready: 'success', triage: 'neutral' }
 type Group = 'needs' | 'running' | 'ready' | 'triage'
 const groupOf = (i: IssueRow): Group =>
   i.running ? 'running' : i.labels.some((l) => l === 'ready-for-human' || l === 'needs-info') ? 'needs' : i.labels.includes('ready-for-agent') ? 'ready' : 'triage'
@@ -93,13 +96,16 @@ function Row1({ issue, run }: { issue: IssueRow; run: string | null }) {
   return (
     <ListItem>
       <Box direction="row" align="start" gap="sm">
-        {joinable ? <Checkbox label={'#' + issue.number} checked={picked.includes(issue.number)} disabled={pending}
-          onChange={(on) => set(ticked, on ? [...picked, issue.number] : picked.filter((n) => n !== issue.number))} /> : null}
+        {joinable ? <Box shrink={false}><Checkbox label={'#' + issue.number} checked={picked.includes(issue.number)} disabled={pending}
+          onChange={(on) => set(ticked, on ? [...picked, issue.number] : picked.filter((n) => n !== issue.number))} /></Box> : null}
+        <Box height={20} justify="center" shrink={false}>
+          {issue.running ? <Spinner label="Läuft" labelHidden /> : <Text size="sm" muted={groupOf(issue) === 'triage'} tone={GROUP_TONE[groupOf(issue)]}>●</Text>}
+        </Box>
         <Box grow minWidth={0} gap="xs">
           <Text size="sm" weight="medium">{issue.title}</Text>
           <Row gap="xs" wrap align="center">
-            <Text size="xs" muted>{'#' + issue.number}</Text>
-            {chips(issue).map((l) => <Badge key={l} tone={l === 'wontfix' ? 'danger' : undefined}>{l}</Badge>)}
+            {joinable ? null : <Text size="xs" muted>{'#' + issue.number}</Text>}
+            {[...chips(issue), ...clusters(issue)].map((l) => <Badge key={l} tone={labelTone(l)}>{l}</Badge>)}
             <Text size="xs" muted><RelativeTime at={issue.createdAt} format="short" /></Text>
           </Row>
           {issue.running ? <Text size="xs" tone="accent">Läuft beim Coordinator</Text> : null}
@@ -141,15 +147,18 @@ export function Issues() {
       {v && !v.run && !v.error ? <Text size="xs" muted>Kein Coordinator aktiv: Starten ist erst mit laufendem Coordinator möglich.</Text> : null}
       {labels.length ? (
         <Row gap="xs" wrap>
-          <Button size="xs" variant={chip ? 'ghost' : 'solid'} onPress={() => set(label, '')}>{'Alle ' + all.length}</Button>
-          {labels.map((l) => <Button key={l} size="xs" variant={chip === l ? 'solid' : 'ghost'} onPress={() => set(label, chip === l ? '' : l)}>{l + ' ' + all.filter((i) => i.labels.includes(l)).length}</Button>)}
+          <Pill active={!chip} onPress={() => set(label, '')}>{'Offen · ' + all.length}</Pill>
+          {labels.map((l) => <Pill key={l} active={chip === l} onPress={() => set(label, chip === l ? '' : l)}>{l + ' · ' + all.filter((i) => i.labels.includes(l)).length}</Pill>)}
         </Row>
       ) : null}
       {picked.length > 1 ? (
-        <Row gap="xs" align="center">
-          <Button size="sm" tone="accent" variant="solid" disabled={!v?.run || picked.some((n) => read(busy).includes(n))} onPress={() => void start(picked)}>{picked.length + ' Issues als eine Aufgabe starten'}</Button>
-          <Button size="sm" variant="ghost" onPress={() => set(ticked, [])}>Abbrechen</Button>
-        </Row>
+        <Box border="accent" background="accent" radius="md" padding="sm" gap="xs">
+          <Text size="sm">{picked.length + ' ausgewählt · ein Task, ein PR'}</Text>
+          <Row gap="xs" align="center" justify="end">
+            <Button size="sm" variant="ghost" onPress={() => set(ticked, [])}>Abbrechen</Button>
+            <Button size="sm" tone="accent" variant="solid" icon="play" tooltip="Legt einen Task für alle Ausgewählten an" disabled={!v?.run || picked.some((n) => read(busy).includes(n))} onPress={() => void start(picked)}>Als Paket starten</Button>
+          </Row>
+        </Box>
       ) : null}
       {v && !v.error && !rows.length ? <EmptyState icon="check" title={chip ? 'Keine Issues mit diesem Label' : 'Keine offenen Issues'} /> : null}
       {groups.map((g) => {
@@ -159,6 +168,16 @@ export function Issues() {
             renderRows={(limit) => list.slice(0, limit).map((i) => <Row1 key={i.number} issue={i} run={v?.run ?? null} />)} />
         ) : null
       })}
+      {v && !v.error ? <Text size="xs" muted>Starten legt einen Task mit „Source: issue &lt;n&gt;“ im Coordinator-Run an. Geschlossene Issues und PRs siehst du auf GitHub.</Text> : null}
     </Stack>
+  )
+}
+
+/** Pill chip: a round Box around a ghost Button (the kit has no pill button). */
+function Pill({ active, onPress, children }: { active: boolean; onPress: () => void; children: string }) {
+  return (
+    <Box radius="full" border={active ? 'accent' : true} background={active ? 'accent' : 'none'}>
+      <Button size="xs" variant="ghost" onPress={onPress}>{children}</Button>
+    </Box>
   )
 }

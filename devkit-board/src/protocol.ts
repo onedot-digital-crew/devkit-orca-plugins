@@ -67,7 +67,7 @@ export type Snapshot = { v: 1; at: number; run: BoardRun }
 export type BoardProject = { project?: string; name: string; stack: string; providers: string[]; design: string }
 
 /** Persisted Board settings. */
-export type BoardSettings = { error: string | null; overlayError?: string; values: Record<string, string>; configuredValues: Record<string, string>; /** The error per setting that could not be read. */ errors: Record<string, string> }
+export type BoardSettings = { error: string | null; overlayError?: string; values: Record<string, string>; configuredValues: Record<string, string> }
 
 /** Where an effective devkit setting comes from; `scope` names the repo or global entry of a file. */
 export type DevkitEffective = { value: string | null; layer: 'env' | 'config' | 'settings' | 'default'; scope: 'repo' | 'global' }
@@ -81,7 +81,8 @@ type Stored = { global: string | null; repo: string | null }
 export type DevkitSwitch = { env: string; label: string; help: string; topic: string; scope: string; set: string; effective: DevkitEffective; config: Stored; settings: Stored }
 /** One runtime of `content/model-runtimes.json`; `label` and `help` come from there. */
 export type DevkitRuntime = { name: string; label: string; help: string; effective: DevkitEffective; config: string | null; settings: string | null }
-export type DevkitSettings = { repo: string | null; switches: DevkitSwitch[]; runtimes: DevkitRuntime[] }
+export type DevkitSettings = { repo: string | null; switches: DevkitSwitch[]; runtimes: DevkitRuntime[]; coordinator?: DevkitCoordinatorField[] }
+export type DevkitCoordinatorField = { name: string; label: string; choices: string[]; effective: DevkitEffective; settings: Stored }
 /** `value: null` removes the key from settings.json. Without `repo` a switch is saved globally. */
 export type DevkitWrite = { name?: string; runtime?: string; repo?: string | null; value: string | null; workspaceId: string | null }
 

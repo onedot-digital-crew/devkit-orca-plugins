@@ -1,7 +1,7 @@
 // The devkit Board: the coordinator Run, Specs, Issues and Setup as Orca's own components. Orca draws it with its own font and
 // theme tokens; there is no CSS of ours. Patterns: orca-community-plugins (MIT), commit 4bbd05a6be.
 import {
-  atom, Badge, Box, Button, Callout, EmptyState, Heading, Row, host, IconButton, Input, List, ListItem, on, plugin, read, Select, set,
+  atom, Badge, Box, Button, Callout, EmptyState, Grid, Heading, Row, host, IconButton, Input, List, ListItem, on, plugin, read, Select, set,
   Skeleton, Spinner, Stack, Switch, Tab, Tabs, Text, type IconName, type OrcaNode, type PanelContext, type Press, type Tone
 } from 'orca'
 import { Issues, loadIssues, resetIssues } from './issues'
@@ -90,7 +90,7 @@ const loadSettings = () => {
   const fresh = latest('settings')
   return plugin.request('board.settings').then(
     fresh((v: BoardSettings) => set(settings, v)),
-    fresh((e: unknown) => set(settings, { error: text(e), values: {}, configuredValues: {}, errors: {} }))
+    fresh((e: unknown) => set(settings, { error: text(e), values: {}, configuredValues: {} }))
   )
 }
 const loadDevkit = () => {
@@ -174,10 +174,10 @@ async function change(name: string, value: string): Promise<void> {
     return
   }
   const s = read(settings)
-  // A good write clears the row's error, a read error included; a refusal is remembered until the next write.
+  // A good write clears the row's error; a refusal is remembered until the next write.
   if (answer.ok && s) {
     refreshAfterWrite()
-    set(settings, { ...s, values: { ...s.values, [name]: answer.value }, errors: { ...s.errors, [name]: '' } })
+    set(settings, { ...s, values: { ...s.values, [name]: answer.value } })
   }
   set(rowErrors, answer.ok ? Object.fromEntries(Object.entries(read(rowErrors)).filter(([k]) => k !== name)) : { ...read(rowErrors), [name]: answer.message })
   set(saving, null)
@@ -302,8 +302,8 @@ function Item({ icon, title, help, value, tone, note, onPress, go, children }: I
 }
 
 /** devkit measures sign-in per runtime and provider and quota per model; another route's reading says nothing. */
-function health(s: BoardStatus, c: ModelChoice | null | undefined): { tone: Tone; label: string } | null {
-  const m = c && s.models.find((item) => item.runtime === c.runtime && item.provider === c.provider)
+function health(models: BoardStatus['models'], c: BoardModelChoice | null | undefined): { tone: Tone; label: string } | null {
+  const m = c && models.find((item) => item.runtime === c.runtime && item.provider === c.provider)
   if (m?.loggedIn === false) return { tone: 'danger', label: 'abgemeldet' }
   return m?.limited && m.model === c?.model ? { tone: 'warning', label: 'Limit erreicht' } : null
 }
@@ -369,14 +369,24 @@ function shownRun(): { run: BoardRun | null; at: number | null; stale: boolean }
   return snap?.v === 1 ? { run: snap.run, at: snap.at, stale: true } : { run: null, at: null, stale: true }
 }
 
+/** The four stages as segmented bars: done fills green, the current one takes the card's tone, later ones stay grey. */
 function Phases({ card }: { card: BoardCard }) {
-  const active: Tone = card.state === 'needs' ? 'warning' : 'accent'
+  const tones: Tone[] = PHASES.map((_, i) => (i < card.phase ? 'success' : i === card.phase ? (card.state === 'needs' ? 'warning' : 'accent') : 'neutral'))
   return (
-    <Row gap="xs" wrap>
-      {PHASES.map((name, i) => <Badge key={name} tone={i < card.phase ? 'success' : i === card.phase ? active : 'neutral'}>{i === card.phase && card.detail ? card.detail : name}</Badge>)}
-    </Row>
+    <Grid columns={4} gap="xs">
+      {PHASES.map((name, i) => (
+        <Stack key={name} gap="xs">
+          <Box height={6} radius="full" border={i <= card.phase ? tones[i] : false} background={i <= card.phase ? tones[i] : 'muted'} />
+          <Text size="xs" muted={i !== card.phase} weight={i === card.phase ? 'semibold' : 'regular'}>{i === card.phase && card.detail ? card.detail : name}</Text>
+        </Stack>
+      ))}
+    </Grid>
   )
 }
+
+/** The state dot before a title: warning needs you, accent runs, success is done, neutral rests. */
+const DOT_TONE: Record<BoardCard['state'], Tone> = { needs: 'warning', working: 'accent', done: 'success', idle: 'neutral' }
+const Dot = ({ tone }: { tone: Tone }) => <Text size="sm" muted={tone === 'neutral'} tone={tone}>●</Text>
 
 const STATE_WORD: Record<BoardCard['state'], string> = { needs: 'wartet seit ', working: 'arbeitet seit ', idle: 'ruht seit ', done: 'fertig vor ' }
 
@@ -387,10 +397,10 @@ function WorkerCard({ card }: { card: BoardCard }) {
     <Box border={needs ? 'warning' : true} radius="md" background="card" padding="sm">
       <Stack gap="sm">
         <Box direction="row" align="start" justify="between" gap="sm">
-          <Box grow minWidth={0}><Text weight="semibold" truncate>{card.title}</Text></Box>
+          <Box grow minWidth={0} direction="row" align="center" gap="xs"><Dot tone={DOT_TONE[card.state]} /><Text weight="semibold" truncate>{card.title}</Text></Box>
           <Badge>{card.host}</Badge>
         </Box>
-        <Text size="xs" muted>{card.agent + (card.since ? ' · ' + STATE_WORD[card.state] + since(card.since) : '')}</Text>
+        <Box paddingX="md"><Text size="xs" muted>{card.agent + (card.since ? ' · ' + STATE_WORD[card.state] + since(card.since) : '')}</Text></Box>
         {card.question ? <Callout tone="warning"><Text size="sm">{card.question}</Text></Callout> : null}
         <Phases card={card} />
         {card.terminal || card.pr ? (
@@ -413,9 +423,14 @@ function Counters({ cards, merged, stale }: { cards: BoardCard[]; merged: number
   const visible = tiles.filter(([n]) => n > 0)
   if (!visible.length) return null
   return (
-    <Row gap="xs" wrap>
-      {visible.map(([n, label, tone]) => <Badge key={label} tone={stale ? 'neutral' : tone}>{n + ' ' + label}</Badge>)}
-    </Row>
+    <Grid columns={4} gap="xs">
+      {visible.map(([n, label, tone]) => (
+        <Box key={label} background="muted" radius="md" padding="sm" gap="none">
+          <Text weight="semibold" tone={stale ? undefined : tone} muted={stale || tone === 'neutral'}>{String(n)}</Text>
+          <Text size="xs" muted>{label}</Text>
+        </Box>
+      ))}
+    </Grid>
   )
 }
 
@@ -428,12 +443,12 @@ function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: bo
     <Box border radius="md" background="card" padding="sm">
       <Stack gap="sm">
         {holder ? (
-          <Box direction="row" align="center" justify="between" gap="sm">
+          <Box direction="row" align="start" justify="between" gap="sm">
             <Stack gap="none">
-              <Text weight="semibold">Coordinator läuft</Text>
-              <Text size="xs" muted>{[holder.host, holder.agent, holder.since ? 'seit ' + since(holder.since) : ''].filter(Boolean).join(' · ')}</Text>
+              <Box direction="row" align="center" gap="xs"><Dot tone={stale ? 'neutral' : 'success'} /><Text weight="semibold">{stale ? 'Coordinator (veraltet)' : 'Coordinator läuft'}</Text></Box>
+              <Box paddingX="md"><Text size="xs" muted>{[holder.host, holder.agent, holder.since ? 'seit ' + since(holder.since) : ''].filter(Boolean).join(' · ')}</Text></Box>
             </Stack>
-            <Badge tone={stale ? 'neutral' : 'accent'}>{stale ? 'Veraltet' : 'Aktiv'}</Badge>
+            {holder.terminal ? <Button size="xs" variant="outline" icon="terminal" tooltip="Zeigt das Terminal des Coordinators" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button> : null}
           </Box>
         ) : (
           <Stack gap="sm">
@@ -450,7 +465,6 @@ function CoordinatorCard({ run, stale, risk }: { run: BoardRun | null; stale: bo
           </Stack>
         )}
         {run ? <Counters cards={run.cards} merged={run.merged} stale={stale} /> : null}
-        {holder?.terminal ? <Row justify="end"><Button size="xs" variant="outline" icon="terminal" tooltip="Zeigt das Terminal des Coordinators" onPress={() => void open(holder.terminal ?? '')}>Zum Coordinator</Button></Row> : null}
       </Stack>
     </Box>
   )
@@ -482,13 +496,17 @@ function Overview() {
           <Skeleton shape="block" lines={5} label="Worker werden gelesen" />
         </Stack>
       ) : null}
-      {group('Braucht dich', 'needs')}
       {run || error ? <CoordinatorCard run={run} stale={stale || !!error} risk={!!risk} /> : null}
+      {group('Braucht dich', 'needs')}
       {run && !cards.length ? <EmptyState icon="agent" title="Keine Worker im Run" description="Aktive Worker erscheinen hier." /> : null}
       {group('Arbeiten', 'working')}
       <BoardGroup id="overview:quiet" title="Fertig oder ruhig" count={quiet.length} initial={false}
-        renderRows={(limit) => quiet.slice(0, limit).map((c) => <ListItem key={c.key} icon={c.state === 'done' ? 'check' : 'info'} title={c.title}
-          description={c.since ? STATE_WORD[c.state] + since(c.since) : c.agent} />)} />
+        renderRows={(limit) => quiet.slice(0, limit).map((c) => <ListItem key={c.key}>
+          <Box direction="row" align="center" justify="between" gap="sm">
+            <Box grow minWidth={0} direction="row" align="center" gap="xs"><Dot tone={DOT_TONE[c.state]} /><Text size="sm" truncate>{c.title}</Text></Box>
+            <Text size="xs" muted>{c.since ? STATE_WORD[c.state] + since(c.since) : (c.state === 'done' ? 'fertig' : 'ruht') + ' · ' + c.agent}</Text>
+          </Box>
+        </ListItem>)} />
     </Stack>
   )
 }
@@ -498,10 +516,10 @@ function SpecsTab() {
   const rows = matchingSpecs(term)
   return (
     <Stack gap="md">
-      <Decisions />
       {noWorkspace() ? null : (
         <Input label="Specs durchsuchen" labelHidden type="search" placeholder="Specs durchsuchen" value={read(query)} onChange={(value) => set(query, value)} />
       )}
+      <Decisions />
       {term && !rows.length ? <Text size="sm" muted>Keine Treffer in den Specs.</Text> : null}
       <Specs rows={rows.filter((r) => r.group !== 'needs')} searching={!!term} />
     </Stack>
@@ -524,16 +542,18 @@ function ProjectFacts({ p, failed }: { p: BoardProject; failed: string | null })
   )
 }
 
-/** "runtime · model", with the provider only when two choices share both. */
-function modelLabel(choices: ModelChoice[]) {
-  return (c: BoardModelChoice) => `${c.runtime} · ${c.model}` + (choices.filter((o) => o.runtime === c.runtime && o.model === c.model).length > 1 ? ` (${c.provider})` : '')
+const PROVIDERS: Record<string, string> = { anthropic: 'Anthropic', 'claude-bridge': 'Claude', 'openai-codex': 'OpenAI', 'vercel-ai-gateway': 'Vercel Token Pass' }
+
+/** "runtime · model · provider" with a readable provider name and the route's health badge when devkit reports one. */
+function modelLabel(c: BoardModelChoice, warn: { label: string } | null) {
+  return [c.runtime, c.model, PROVIDERS[c.provider] ?? c.provider, warn?.label].filter(Boolean).join(' · ')
 }
 
-function modelOptions(choices: ModelChoice[], saved?: BoardModelChoice, auto?: ModelChoice | null) {
-  const label = modelLabel(choices)
+function modelOptions(choices: ModelChoice[], models: BoardStatus['models'], saved?: BoardModelChoice, auto?: ModelChoice | null) {
+  const label = (c: BoardModelChoice) => modelLabel(c, health(models, c))
   const used = auto ? ` (${label(auto)})` : ''
   const baseline = { value: 'auto', label: (saved ? 'Zurück zu Auto' : 'Auto') + used, disabled: !saved }
-  const current = saved ? [{ value: 'current', label: `${saved.runtime} · ${saved.model} (${saved.provider})`, disabled: true }] : []
+  const current = saved ? [{ value: 'current', label: label(saved), disabled: true }] : []
   return [baseline, ...current, ...choices.map((c, i) => ({ value: String(i), label: label(c) }))]
 }
 
@@ -558,12 +578,12 @@ function EffortPick({ tier, saved, choice, disabled }: { tier: string; saved: Bo
   )
 }
 
-function ModelPick({ tier, saved, choices, disabled, auto }: { tier: string; saved?: BoardModelChoice; choices: ModelChoice[]; disabled: boolean; auto?: ModelChoice | null }) {
+function ModelPick({ tier, saved, choices, models, disabled, auto }: { tier: string; saved?: BoardModelChoice; choices: ModelChoice[]; models: BoardStatus['models']; disabled: boolean; auto?: ModelChoice | null }) {
   const offered = saved && choices.find((c) => c.runtime === saved.runtime && c.provider === saved.provider && c.model === saved.model)
   return (
     <Stack gap="xs">
       <Select label={'Modell für ' + title(tier)} labelHidden value={saved ? 'current' : 'auto'} disabled={disabled}
-        options={modelOptions(choices, saved, auto)}
+        options={modelOptions(choices, models, saved, auto)}
         onChange={(v) => {
           if (v === 'auto' && saved) return void save({ tier, choice: null })
           const c = choices[Number(v)]
@@ -592,7 +612,7 @@ function modelHelp(row?: ModelTier) {
 function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row?: ModelTier; working: string | null }) {
   const effective = row?.effective ?? null
   const saved = s.boardChoices?.[tier]
-  const warn = health(s, effective)
+  const warn = health(s.models, effective)
   const account = row?.account
   const help = modelHelp(row)
   return (
@@ -609,7 +629,7 @@ function ModelRow({ s, tier, row, working }: { s: BoardStatus; tier: string; row
             <Button size="xs" variant="outline" disabled={working !== null}
               onPress={() => void save({ tier, choice: null })}>Zurück zu Auto</Button>
           </Stack>
-        ) : <ModelPick tier={tier} saved={saved} choices={modelChoices(s.workspaceId, row)} disabled={working !== null} auto={row?.source === 'auto' ? effective : null} />}
+        ) : <ModelPick tier={tier} saved={saved} choices={modelChoices(s.workspaceId, row)} models={s.models} disabled={working !== null} auto={row?.source === 'auto' ? effective : null} />}
       </Box>
     </Stack>
   )
@@ -641,8 +661,7 @@ const ONOFF = [{ value: 'on', label: 'An' }, { value: 'off', label: 'Aus' }]
 
 function settingsControls(working: string | null) {
   const cfg = read(settings)
-  // A write's answer replaces what the first read said about that row.
-  const errors = { ...cfg?.errors, ...read(rowErrors) }
+  const errors = read(rowErrors)
   const pending = read(saving)
   const values = { ...cfg?.values }
   const disabled = working !== null || !!cfg?.overlayError
@@ -687,19 +706,25 @@ function RowNote({ id, shown, effective, shadowed = false }: { id: string; shown
 
 const SECONDS = ['300', '900', '1800', '3600']
 
-/** Pattern 1 and 3 of PATTERNS.md: a card with the group name and its count. */
+/** Pattern 1 of PATTERNS.md: the same muted heading and one card as every other Setup group. */
 function SettingsGroup({ title, count, children }: { title: string; count: number; children: OrcaNode }) {
-  return (
-    <Box border radius="md" padding="sm" gap="sm" background="card">
-      <Row justify="between"><Text weight="semibold">{title}</Text><Badge>{count}</Badge></Row>
-      {children}
-    </Box>
-  )
+  return <Section title={title + ' · ' + count}>{children}</Section>
 }
 
 function SettingsHelp({ id, label, help }: { id: string; label: string; help: string }) {
   return <IconButton icon="info" label={'Hilfe: ' + label} tooltip={help} size="xs" variant="ghost"
     onPress={() => set(devkitHelp, read(devkitHelp) === id ? null : id)} />
+}
+
+function SwitchControl({ row, seconds, shown, on, off, options, disabled, write }: { row: DevkitSwitch; seconds: boolean; shown: string | null; on: string; off: string; options: { value: string; label: string }[]; disabled: boolean; write: (value: string | null) => void }) {
+  if (seconds && row.scope !== 'once') return <>
+    <Box grow minWidth={0}><Text size="sm">{row.label}</Text></Box>
+    <Box shrink={false} width={170}><Select label={row.label} labelHidden value={shown ?? ':default'} disabled={disabled} options={options} onChange={(v) => write(v === ':default' ? null : v)} /></Box>
+  </>
+  return <Box grow minWidth={0}>
+    {row.scope === 'once' ? <Text size="sm">{row.label}</Text>
+      : <Switch label={row.label} checked={shown === on} disabled={disabled} onChange={(v) => write(v ? on : off)} />}
+  </Box>
 }
 
 function DevkitSwitchRow({ row, scope, repo, disabled }: { row: DevkitSwitch; scope: 'global' | 'repo'; repo: string | null; disabled: boolean }) {
@@ -713,11 +738,7 @@ function DevkitSwitchRow({ row, scope, repo, disabled }: { row: DevkitSwitch; sc
   return (
     <Box key={row.env} padding="sm" gap="xs">
       <Box direction="row" align="center" gap="xs">
-        <Box grow minWidth={0}>
-          {row.scope === 'once' ? <Text size="sm">{row.label}</Text>
-            : seconds ? <Select label={row.label} value={shown ?? ':default'} disabled={disabled} options={options} onChange={(v) => write(v === ':default' ? null : v)} />
-            : <Switch label={row.label} checked={shown === on} disabled={disabled} onChange={(v) => write(v ? on : off)} />}
-        </Box>
+        <SwitchControl row={row} seconds={seconds} shown={shown ?? null} on={on} off={off} options={options} disabled={disabled} write={write} />
         <SettingsHelp id={row.env} label={row.label} help={row.help} />
         {own !== null && row.scope !== 'once' ? <Button size="xs" variant="ghost" tooltip="Entfernt den gespeicherten Wert" disabled={disabled} onPress={() => write(null)}>Zurücksetzen</Button> : null}
       </Box>
@@ -735,8 +756,9 @@ function DevkitRuntimeRow({ rt, disabled }: { rt: DevkitRuntime; disabled: boole
   return (
     <Box key={rt.name} padding="sm" gap="xs">
       <Box direction="row" align="center" gap="xs">
-        <Box grow minWidth={0}>
-          <Select label={rt.label} value={rt.effective.value ?? 'auto'} disabled={disabled} options={RUNTIME_OPTIONS}
+        <Box grow minWidth={0}><Text size="sm">{rt.label}</Text></Box>
+        <Box shrink={false} width={170}>
+          <Select label={rt.label} labelHidden value={rt.effective.value ?? 'auto'} disabled={disabled} options={RUNTIME_OPTIONS}
             onChange={(value) => void saveDevkit(id, { runtime: rt.name, value })} />
         </Box>
         <SettingsHelp id={id} label={rt.label} help={rt.help} />
@@ -748,7 +770,19 @@ function DevkitRuntimeRow({ rt, disabled }: { rt: DevkitRuntime; disabled: boole
   )
 }
 
-/** Every devkit setting from content/switches.json and content/model-runtimes.json; labels and tooltips come from there. */
+function CoordinatorSettings({ fields, scope, repo, disabled }: { fields: DevkitSettings['coordinator']; scope: 'repo' | 'global'; repo: string | null; disabled: boolean }) {
+  if (!fields?.length) return null
+  return <SettingsGroup title="Coordinator" count={fields.length}>
+    {fields.map((field) => <Box key={field.name} padding="sm" gap="xs">
+      <Select label={field.label} value={field.settings[scope] ?? ''} disabled={disabled}
+        options={[{ value: '', label: 'Standard' }, ...field.choices.map((value) => ({ value, label: value }))]}
+        onChange={(value) => void saveDevkit(field.name, { name: field.name, value: value || null, repo: scope === 'repo' ? repo : null })} />
+      <RowNote id={field.name} shown={field.settings[scope]} effective={field.effective} shadowed={false} />
+    </Box>)}
+  </SettingsGroup>
+}
+
+/** Settings and labels from devkit settings show. */
 function DevkitSettingsRows() {
   const view = read(devkitView)
   const data = view?.settings
@@ -770,6 +804,7 @@ function DevkitSettingsRows() {
         const rows = data.switches.filter((r) => r.topic === topic)
         return <SettingsGroup key={topic} title={topic} count={rows.length}>{rows.map((row) => <DevkitSwitchRow key={row.env} row={row} scope={active} repo={data.repo} disabled={disabled} />)}</SettingsGroup>
       })}
+      <CoordinatorSettings fields={data.coordinator} scope={active} repo={data.repo} disabled={disabled} />
       <SettingsGroup title="Laufzeiten (alle Projekte)" count={data.runtimes.length}>
         {data.runtimes.map((rt) => <DevkitRuntimeRow key={rt.name} rt={rt} disabled={disabled} />)}
       </SettingsGroup>

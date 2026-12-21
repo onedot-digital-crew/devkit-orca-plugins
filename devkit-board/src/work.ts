@@ -183,13 +183,13 @@ function cardOf(w: RawWorker, read: Read): BoardCard | null {
   }
 }
 
-/** worker-list is newest first: the first dispatch of a task is its current one. */
 // A pending gate whose task has no dispatch row still needs the owner.
 // fallow-ignore-next-line complexity
 const gateCard = (g: RawGate, read: Read): BoardCard => {
   const task = read.tasks.find((t) => t.id === (g.taskId ?? g.task_id))
   return { key: g.taskId ?? g.task_id ?? g.id, gate: g.id, title: named(task?.task_title) || 'Aufgabe', host: 'Lokal', agent: '', state: 'needs', since: stamp(g.created_at), question: g.question ?? 'Entscheidung offen', phase: 0, detail: '', terminal: null, pr: null }
 }
+/** worker-list is newest first: the first dispatch of a task is its current one. */
 const cardsOf = (read: Read) => {
   const cards = read.workers.filter((w, i) => read.workers.findIndex((x) => x.taskId === w.taskId) === i).flatMap((w) => cardOf(w, read) ?? [])
   const lone = read.gates.filter((g) => g.status === 'pending' && !cards.some((c) => c.key === (g.taskId ?? g.task_id ?? g.id)))
@@ -210,9 +210,10 @@ async function allWorkers(id: string, env: string[]): Promise<RawWorker[]> {
     if (!Array.isArray(answer?.workers)) throw new Error('Orca liefert keine Worker-Liste. Bitte Orca aktualisieren.')
     workers.push(...answer.workers)
     const next = answer.nextCursor
-    // Every page must be whole: a cut page is not read, and the list ends only on a page that reports nothing more.
-    if ((answer.truncated || answer.hasMore) && (next === undefined || next === null)) break
-    if (next === undefined || next === null) return workers
+    if (next === undefined || next === null) {
+      if (answer.truncated || answer.hasMore) throw new Error('Orca hat die Liste gekürzt. Die Worker-Liste ist unvollständig.')
+      return workers
+    }
     if (typeof next !== 'string' || !next.trim() || seen.has(next)) throw new Error('Die Worker-Liste ist unvollständig. Ungültiger Seitenzeiger.')
     seen.add(next)
     cursor = next

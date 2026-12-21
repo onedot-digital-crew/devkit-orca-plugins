@@ -76,7 +76,7 @@ const base = {
   'board.run': () => runView(),
   'issues.read': () => issues,
   'board.project': () => project,
-  'board.settings': () => ({ error: null, values: { 'code-mode': 'on' }, configuredValues: {}, errors: {} })
+  'board.settings': () => ({ error: null, values: { 'code-mode': 'on' }, configuredValues: {} })
 }
 
 const tabs = (name: string, extra: Record<string, unknown> = {}) => ({ persisted: { plugin: { tab: name } }, requests: { ...base, ...specs.good.requests, ...extra } })

@@ -1,14 +1,17 @@
-import { atom, Badge, Box, Button, Collapsible, List, Row, read, set, type Tone, Separator, Stack, Text, type OrcaNode } from 'orca'
+import { atom, Box, Button, Collapsible, List, read, set, type Tone, Separator, Stack, Text, type OrcaNode } from 'orca'
 
 const flat = (n: OrcaNode): OrcaNode[] => (Array.isArray(n) ? n.flatMap(flat) : n === null || n === undefined || typeof n === 'boolean' ? [] : [n])
 
 /** A grey header over one rounded card; its rows are divided by hairlines. */
-export function Section({ title, children }: { title: string; children: OrcaNode }) {
+export function Section({ title, tone, children }: { title: string; tone?: Tone; children: OrcaNode }) {
   const rows = flat(children)
   if (!rows.length) return null
   return (
     <Stack gap="sm">
-      <Box paddingX="xs"><Text size="xs" muted weight="medium">{title}</Text></Box>
+      <Box paddingX="xs" direction="row" align="center" gap="xs">
+        {tone ? <Text size="xs" muted={tone === 'neutral'} tone={tone}>●</Text> : null}
+        <Text size="xs" muted weight="medium">{title}</Text>
+      </Box>
       <Box border radius="lg" background="card" paddingX="xs">
         <Stack gap="none">
           {rows.map((row, i) => <Stack key={i} gap="none">{i ? <Separator /> : null}<Box paddingY="xs">{row}</Box></Stack>)}
@@ -28,7 +31,7 @@ export function resetGroups() {
   set(opened, {})
 }
 
-export function BoardGroup({ id, title, count, total = count, tone, initial, unbounded, renderRows, renderFooter }: BoardGroupProps) {
+export function BoardGroup({ id, title, count, total = count, initial, unbounded, renderRows, renderFooter }: BoardGroupProps) {
   if (!count) return null
   const more = read(expanded)[id]
   const limit = more || unbounded ? count : Math.min(count, 5)
@@ -49,7 +52,7 @@ export function BoardGroup({ id, title, count, total = count, tone, initial, unb
   )
   return (
     <Stack gap="xs">
-      <Row justify="between" align="center"><Text weight="semibold">{title}</Text><Badge tone={tone}>{total}</Badge></Row>
+      <Box paddingX="xs"><Text size="xs" muted weight="medium">{title + ' · ' + total}</Text></Box>
       {content}
     </Stack>
   )

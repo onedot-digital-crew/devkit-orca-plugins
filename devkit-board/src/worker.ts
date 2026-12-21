@@ -122,13 +122,12 @@ function readSettings() {
   }
   const values: Record<string, string> = {}
   const configuredValues: Record<string, string> = {}
-  const errors: Record<string, string> = {}
   for (const [name, { key, fallback }] of Object.entries(SETTINGS)) {
     const configured = get(data, key)
     configuredValues[name] = display(configured, fallback)
     values[name] = display(get(overlay, key) ?? configured, fallback)
   }
-  return { values, configuredValues, errors, ...(overlayError ? { overlayError } : {}) }
+  return { values, configuredValues, ...(overlayError ? { overlayError } : {}) }
 }
 
 /** The part of `devkit status --json` the Board reads. */
@@ -213,7 +212,7 @@ async function showDevkit(cwd: string): Promise<DevkitSettings> {
 // devkit settings validates the repository slug and each switch value; only argv-shaped input is screened here.
 async function writeDevkit({ name, runtime, repo, value, workspaceId }: DevkitWrite) {
   const { cwd } = await devkitCwd(workspaceId ?? null)
-  if (runtime !== undefined ? typeof runtime !== 'string' || !/^[a-z][a-z0-9-]*$/.test(runtime) : typeof name !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(name)) throw new Error('Invalid setting')
+  if (runtime !== undefined ? typeof runtime !== 'string' || !/^[a-z][a-z0-9-]*$/.test(runtime) : typeof name !== 'string' || !/^(?:[A-Z][A-Z0-9_]*|coordinator\.(?:runtime|surface))$/.test(name)) throw new Error('Invalid setting')
   if (value !== null && (typeof value !== 'string' || !/^[a-z0-9]+$/.test(value))) throw new Error('Invalid value')
   if (repo !== undefined && repo !== null && (typeof repo !== 'string' || repo.startsWith('-'))) throw new Error('Invalid repository')
   const target = runtime !== undefined ? ['--runtime', runtime] : [name!]
@@ -288,6 +287,10 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
   // fallow-ignore-next-line complexity
   async function publish(view: BoardRunView) {
     const { run, workspaceId } = view
+    if (view.error) {
+      orca.log('board.run: ' + view.error)
+      return setBar('devkit · Run nicht verfügbar', true, 'Run nicht verfügbar · Board öffnen')
+    }
     if (!run || !workspaceId) return void (await setBar('devkit', false, 'Kein Workspace · Board öffnen'))
     const stored = (await orca.storage.get(SNAPSHOT) ?? {}) as Record<string, Snapshot>
     if (JSON.stringify(stored[workspaceId]?.run) !== JSON.stringify(run)) {
@@ -317,18 +320,28 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
     bar = text
     await orca.host.call('statusBar.update', { id: 'board', text, tone: warn ? 'warning' : 'neutral', tooltip })
   }
+  const contextError = 'Orca nicht erreichbar.'
+  const focusedWorkspace = () => orca.host.call('workspace.readContext')
+    .then((context) => context?.workspaceId ?? null)
+    .catch(async (e) => {
+      orca.log('workspace.readContext: ' + message(e))
+      await setBar('devkit · Orca nicht erreichbar', true, 'Orca nicht erreichbar · Board öffnen').catch((error) => orca.log('statusBar.update: ' + message(error)))
+      return undefined
+    })
   // One read at a time: the agent events, the panel's poll and a button press share its answer. A shared read that began in
   // another workspace is not handed to the one in focus now; that caller reads again.
   const shared = () => reading ??= (async () => {
     const view = await readRun(orca, launched)
     // Counts and notifications belong to the project in focus now.
-    const active = (await orca.host.call('workspace.readContext').catch(() => null))?.workspaceId ?? null
+    const active = await focusedWorkspace()
+    if (active === undefined) return { ...view, run: null, error: contextError }
     if (view.workspaceId === active) await publish(view).catch((e) => orca.log('publish: ' + message(e)))
     return view
   })().finally(() => { reading = undefined })
   // fallow-ignore-next-line complexity
   const refresh = async () => {
-    const active = (await orca.host.call('workspace.readContext').catch(() => null))?.workspaceId ?? null
+    const active = await focusedWorkspace()
+    if (active === undefined) return { workspaceId: null, at: Date.now(), run: null, error: contextError }
     if (!active) { await setBar('devkit', false, 'Kein Workspace · Board öffnen'); return { workspaceId: null, at: Date.now(), run: null, error: null } }
     const view = await shared()
     return view.workspaceId === active ? view : shared()
@@ -341,6 +354,7 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
     launching.add(workspaceId)
     let key = workspaceId
     let owner = false
+    let attempted = false
     try {
       const active = await activeWorkspace()
       if (!active || active.id !== workspaceId) throw new Error(changed)
@@ -353,18 +367,25 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
       const view = await readRun(orca)
       if (view.workspaceId !== workspaceId) throw new Error(changed)
       if (view.error || !view.run) throw new Error(view.error ?? 'Kein Workspace aktiv.')
-      if (view.run.holder) throw new Error('Ein Coordinator läuft bereits.')
-      const choice = await implementation()
-      const args = choice?.runtime === 'claude' && isLocal(active) ? await modelArgs(choice, active.path) : null
+      if (view.run.holder) {
+        launched.delete(key)
+        if (view.run.holder.terminal) return await openTerminal(view.run.holder.terminal)
+        throw new Error('Ein Coordinator läuft bereits.')
+      }
+      if (!isLocal(active)) throw new Error('Den Coordinator auf dem Host des Projekts starten.')
+      const target = JSON.parse(await devkit(['settings', 'coordinator-target'], 30_000, active.path))
+      if (!['claude', 'codex', 'pi'].includes(target?.runtime) || target?.surface !== 'terminal') throw new Error('Ungültiges Coordinator-Startziel.')
+      const choice = target.runtime === 'claude' ? await implementation() : undefined
+      const args = choice?.runtime === target.runtime ? await modelArgs(choice, active.path) : ['--agent', target.runtime]
       if ((await activeWorkspace())?.id !== workspaceId) throw new Error(changed)
-      if (args) await launchModel(args, active.path, workspaceId, '/coordinate')
-      else await orca.host.call('agent.launch', { workspaceId, agent: 'claude', prompt: '/coordinate' })
+      attempted = true
+      await launchModel(args, active.path, workspaceId, '/coordinate already launched to the resolved target; continue with Run discovery, not another launch.')
       // The grace period before the Run shows the coordinator starts when the launch returns.
       launched.set(key, Date.now())
       return { ok: true, message: 'Coordinator gestartet.' }
     } catch (error) {
-      if (owner) launched.delete(key)
-      return { ok: false, message: message(error) }
+      if (owner && !attempted) launched.delete(key)
+      return { ok: false, message: reason(error) }
     } finally {
       launching.delete(workspaceId)
       if (owner) projects.delete(key)
@@ -387,7 +408,7 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
     states.set(e.paneKey, state)
     const view = await refresh()
     // A read that began before a workspace switch is not posted to the panel of the new one.
-    if (view.workspaceId === ((await orca.host.call('workspace.readContext').catch(() => null))?.workspaceId ?? null)) orca.panels.post('board.run', view)
+    if (view.workspaceId === await focusedWorkspace()) orca.panels.post('board.run', view)
   })
 }
 
@@ -418,7 +439,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       return { error: null, ...readSettings() }
     } catch (error) {
-      return { error: message(error), values: {}, configuredValues: {}, errors: {} }
+      return { error: message(error), values: {}, configuredValues: {} }
     }
   })
 
