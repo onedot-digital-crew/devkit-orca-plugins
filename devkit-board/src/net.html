@@ -1,0 +1,1410 @@
+<!doctype html>
+<html lang="de">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width"
+  /><title>Agent-Netz</title>
+  <!-- devkit theme (design/orca-theme): black and white, lime only as a signal. Adapted from patoles/agent-flow @27fa36c (Apache-2.0): hexagon nodes, edge particles. -->
+  <style>
+    body {
+      margin: 0;
+      height: 100dvh;
+      overflow: hidden;
+      background: #0a0a0a;
+    }
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+      touch-action: none;
+    }
+    canvas.drag {
+      cursor: grabbing;
+    }
+    #bar {
+      position: absolute;
+      right: 16px;
+      bottom: 10px;
+      display: flex;
+      gap: 2px;
+      opacity: 0.55;
+      transition: opacity 0.2s;
+    }
+    #bar:hover,
+    #bar:focus-within {
+      opacity: 1;
+    }
+    #bar select,
+    #bar button {
+      min-width: 28px;
+      height: 26px;
+      padding: 0 8px;
+      border: 1px solid #1f1f1f;
+      border-radius: 6px;
+      background: #121212;
+      color: #a3a3a3;
+      font: 12px system-ui;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+    }
+    #bar button:hover {
+      color: #fafafa;
+      border-color: #5a5a5a;
+    }
+    #bar button:focus-visible {
+      outline: 2px solid #fafafa;
+    }
+    #bar #back {
+      color: #fafafa;
+      margin-right: 8px;
+    }
+  </style>
+  <canvas id="bg" aria-hidden="true"></canvas
+  ><canvas
+    id="c"
+    role="img"
+    aria-label="Netz aller laufenden Agents, gruppiert nach Projekt"
+  ></canvas>
+  <div id="bar">
+    <select id="agent" aria-label="Agent auswählen">
+      <option value="">Agent auswählen</option></select
+    ><button id="show">Öffnen</button
+    ><button id="back" hidden>Alle Projekte</button
+    ><button id="out" aria-label="Verkleinern">−</button
+    ><button id="fit" aria-label="Alles zeigen" title="Alles zeigen">
+      100 %</button
+    ><button id="in" aria-label="Vergrößern">+</button
+    ><button id="full" hidden>Vollbild</button>
+  </div>
+  <script>
+    // The token arrives in the address once and stays in this browser.
+    if (location.hash.length > 1) {
+      sessionStorage.boardNet = location.hash.slice(1);
+      history.replaceState(null, "", "/");
+    }
+    const api = async (m, i = {}) => {
+      const r = await fetch("/" + m, {
+        method: "POST",
+        headers: { "x-net": sessionStorage.boardNet || "" },
+        body: JSON.stringify(i),
+      });
+      if (!r.ok) throw Error("HTTP " + r.status);
+      return r.json();
+    };
+    const $ = (id) => document.getElementById(id),
+      cv = $("c"),
+      g = cv.getContext("2d"),
+      TAU = Math.PI * 2,
+      calm = matchMedia("(prefers-reduced-motion:reduce)").matches;
+    // Logos from onedot-devkit: docs/public/logo-mark.svg and design/images/logos.
+    const DEVKIT = new Path2D(
+        "M17 33l13-13 36 36-36 36-13-13 23-23z m56 48a11 11 0 1 0 22 0 11 11 0 1 0-22 0z",
+      ),
+      LOGO = {
+        claude:
+          "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z",
+        pi: "M0 0v24h6v-6h6v-6H6V6h6v6h6V0Zm18 12v12h6V12Z",
+        codex:
+          "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z",
+        opencode: "M22 24H2V0h20zM17 4.8H7v14.4h10z",
+      };
+    for (const q in LOGO) LOGO[q] = new Path2D(LOGO[q]);
+    // Claude in its brand colour; Pi and OpenAI are plain white on black. The frame, not the logo, carries the state.
+    const BRAND = { claude: "#d97757" },
+      C = "#fafafa";
+    const nodes = new Map(),
+      bursts = [],
+      pulses = [],
+      cam = { x: 0, y: 0, s: 1 },
+      AUTO = 9e4;
+    let snap = false,
+      lost = false,
+      heat = 1,
+      now = 0,
+      skew = 0,
+      first = true,
+      W = 0,
+      H = 0,
+      k = 1,
+      near = 1,
+      auto = true,
+      touched = 0,
+      state = null,
+      target = null;
+    const time = () => Date.now() + skew;
+    // A computer without fresh data never looks busy: its agents turn grey until Orca answers again.
+    const old = (h) => lost || !h || h.error || !h.at || time() - h.at > 2e4,
+      st = (a) =>
+        a.status !== "done" && old(state?.hosts.find((h) => h.name === a.host))
+          ? "lost"
+          : a.status;
+    const active = (n) =>
+        n.kind !== "agent" || (n.a.status !== "done" && !n.a.mini),
+      small = (n) => n.kind === "agent" && n.a.status === "idle";
+    const LIME = "#d4ff3a",
+      RED = "#f66f81",
+      GREY = "#7a7a7a",
+      INK = {
+        work: "#e9f6b4",
+        wait: "#b4b4b4",
+        needs: LIME,
+        idle: GREY,
+        stopped: RED,
+        lost: "#5a5a5a",
+        done: "#8a8a8a",
+      };
+    const machine = (h) =>
+      h === "local" ? "Mac" : h.replace(/^spark-/, "Spark ");
+    function resize() {
+      const d = Math.min(devicePixelRatio || 1, 2);
+      W = innerWidth;
+      H = innerHeight;
+      cv.width = W * d;
+      cv.height = H * d;
+      g.setTransform(d, 0, 0, d, 0, 0);
+    }
+    addEventListener("resize", () => {
+      resize();
+      snap = true;
+    });
+    resize();
+    function put(id, kind, near, extra) {
+      let n = nodes.get(id);
+      if (!n) {
+        const t = Math.random() * TAU;
+        n = {
+          id,
+          kind,
+          x: (near?.x || 0) + Math.cos(t) * 90,
+          y: (near?.y || 0) + Math.sin(t) * 60,
+          vx: 0,
+          vy: 0,
+          life: 0,
+          spin: Math.random() * TAU,
+        };
+        heat = 1;
+        nodes.set(id, n);
+      }
+      return Object.assign(n, extra, { seen: true });
+    }
+    const role = (a) =>
+      a.coordinator
+        ? ""
+        : a.bot
+          ? "Bot " + a.bot
+          : a.worker
+            ? "Worker"
+            : "Chat";
+    const dur = (ms) => {
+      const m = Math.max(0, Math.floor(ms / 6e4));
+      return m < 1
+        ? "gerade eben"
+        : m < 60
+          ? m + " min"
+          : m < 1440
+            ? Math.floor(m / 60) + " h " + (m % 60) + " min"
+            : Math.floor(m / 1440) + (m < 2880 ? " Tag" : " Tage");
+    };
+    // How long matters where nothing moves.
+    const doing = (a) => {
+      const q = st(a),
+        t = a.since ? time() - a.since : 0;
+      return q === "lost"
+        ? "keine frischen Daten"
+        : (q === "needs" || q === "wait") &&
+            t > 3e5 &&
+            !a.doing.startsWith("seit")
+          ? a.doing + " seit " + dur(t)
+          : a.doing;
+    };
+    const ORDER = ["needs", "stopped", "work", "wait", "idle", "lost"],
+      waves = [];
+    function apply(s) {
+      state = s;
+      skew = s.now - Date.now();
+      for (const n of nodes.values()) n.seen = false;
+      // Many open sessions can wait in one project: the newest three keep their name, the others are a bare pause sign until hovered.
+      const rest = Object.create(null);
+      for (const a of [...s.agents].sort((x, y) => y.updated - x.updated))
+        a.mini =
+          a.status === "idle" &&
+          !a.coordinator &&
+          (!a.named || (rest[a.project] = (rest[a.project] || 0) + 1) > 3);
+      const core = put("core", "core", null, {}),
+        coord = Object.create(null);
+      for (const a of s.agents)
+        if (a.coordinator && a.status !== "done") coord[a.project] = a.id;
+      const depth = (a) => {
+          let d = 0;
+          while (a?.parent && d < 9) {
+            a = ids.get(a.parent);
+            d++;
+          }
+          return d;
+        },
+        ids = new Map(s.agents.map((a) => [a.id, a]));
+      for (const a of [...s.agents].sort(
+        (x, y) => y.coordinator - x.coordinator || depth(x) - depth(y),
+      )) {
+        // A worker hangs on whoever ordered it, or on its project's coordinator when Orca does not say; everything else on its project.
+        const parent = nodes.get(a.parent),
+          lead = a.worker && a.status !== "done" && nodes.get(coord[a.project]);
+        const boss =
+          (parent?.seen && parent) ||
+          (lead?.seen && lead) ||
+          put("p:" + a.project, "hub", core, { label: a.project, to: core });
+        const was = nodes.get(a.id)?.a,
+          n = put(a.id, "agent", boss, {
+            to: boss,
+            a,
+            rows:
+              a.status === "idle"
+                ? wrap(a.title, 22).length
+                : wrap(a.title, 24, 3).length,
+            away: boss.kind === "agent" && boss.a.project !== a.project,
+          });
+        if (first) continue;
+        if (was && was.updated !== a.updated && a.status === "work" && !calm) {
+          pulses.push({ n, t: 0 });
+          waves.push({ x: n.x, y: n.y, t: 0, far: 150 });
+        }
+        if (!was) {
+          bursts.push({ n, t: 0, c: C });
+        } else if (was.status !== a.status) {
+          heat = Math.max(heat, 0.5);
+          bursts.push({
+            n,
+            t: 0,
+            c: a.status === "done" ? LIME : INK[a.status],
+          });
+        }
+      }
+      for (const n of nodes.values())
+        if (n.kind === "hub") {
+          n.count = n.open = 0;
+          n.ring = [];
+        }
+      for (const n of nodes.values())
+        if (n.seen && n.kind === "agent" && active(n)) {
+          let q = n;
+          while (q.kind === "agent") q = q.to;
+          q.open++;
+          q.ring.push(st(n.a));
+          if (n.a.status === "work" || n.a.status === "wait") q.count++;
+        }
+      for (const n of nodes.values())
+        n.ring?.sort((a, b) => ORDER.indexOf(a) - ORDER.indexOf(b));
+      if (focus && (!nodes.has(focus.id) || !focus.open)) enter(null);
+      if (first) settle();
+      first = false;
+    }
+    function stale() {
+      if (lost) return "keine Daten von Orca";
+      const hosts = state?.hosts ?? [];
+      const bad = hosts.filter(old).map((h) => machine(h.name));
+      const partial = hosts
+        .filter((h) => h.partial)
+        .map((h) => machine(h.name));
+      return [
+        state?.discoveryError && "Serverliste nicht verfügbar",
+        bad.length && bad.join(", ") + ": keine frischen Daten",
+        partial.length && partial.join(", ") + ": unvollständige Daten",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    }
+    async function poll() {
+      if (!document.hidden)
+        try {
+          apply(await api("state"));
+          lost = false;
+        } catch (e) {
+          console.error(e);
+          lost = true;
+        }
+      setTimeout(poll, 1000);
+    }
+    // Labels need room, so nodes are kept apart as boxes, not as points. k enlarges text when the net is zoomed out.
+    const box = (n) =>
+      n.kind === "core"
+        ? [70, 84]
+        : n.kind === "hub"
+          ? n.open
+            ? [85, 64]
+            : [62, 30]
+          : !active(n)
+            ? [13, 13]
+            : small(n)
+              ? [88, 38 + 7.5 * n.rows + 6 * Math.max(0, k - 1)]
+              : [108, 49 + 8.5 * n.rows + 8 * Math.max(0, k - 1)];
+    const mid = (n) =>
+      n.y +
+      (n.kind === "hub"
+        ? 12
+        : n.kind === "agent" && active(n)
+          ? small(n)
+            ? 13 + 7.5 * n.rows
+            : 8 + 8.5 * n.rows
+          : 0);
+    // Heat fades after each change, so the net comes to rest instead of trembling.
+    // The net takes the shape of the window: wide on a wide screen, tall on an upright one.
+    function physics() {
+      const lie = Math.max(0.35, Math.min(3, (W / H) * 1.6));
+      const L = [...nodes.values()];
+      heat *= 0.994;
+      for (const n of L) {
+        n.life += ((n.seen ? 1 : 0) - n.life) * 0.04;
+        if (!n.seen && n.life < 0.02) {
+          nodes.delete(n.id);
+          if (hover === n) hover = null;
+          heat = Math.max(heat, 0.3);
+          continue;
+        }
+        if (n.kind === "core") {
+          n.x = n.y = n.vx = n.vy = 0;
+          continue;
+        }
+        const p = n.to,
+          dx = p.x - n.x,
+          dy = p.y - n.y,
+          d = Math.hypot(dx, dy) || 1,
+          len =
+            n.kind === "hub"
+              ? n.open
+                ? 230
+                : 150
+              : small(n) && active(n)
+                ? 110
+                : active(n)
+                  ? 150
+                  : 50,
+          f = (d - len) * (active(n) ? 0.006 : 0.02);
+        n.vx += (dx / d) * f - (n.x * 0.0007) / lie;
+        n.vy += (dy / d) * f - n.y * 0.0007 * lie;
+      }
+      for (let i = 0; i < L.length; i++)
+        for (let j = i + 1; j < L.length; j++) {
+          const a = L[i],
+            b = L[j],
+            dx = b.x - a.x || 0.1,
+            dy = b.y - a.y || 0.1,
+            f =
+              ((active(a) && active(b) ? 700 : 60) /
+                Math.max(dx * dx + dy * dy, 900)) *
+              0.02;
+          a.vx -= dx * f;
+          a.vy -= dy * f;
+          b.vx += dx * f;
+          b.vy += dy * f;
+        }
+      for (const n of L) {
+        n.vx *= 0.86;
+        n.vy *= 0.86;
+        n.x += n.vx * heat;
+        n.y += n.vy * heat;
+      }
+      // Separation moves positions directly: as a mere force the springs would win and labels would overlap.
+      for (let r = 0; r < 4; r++)
+        for (let i = 0; i < L.length; i++)
+          for (let j = i + 1; j < L.length; j++) {
+            const a = L[i],
+              b = L[j],
+              A = box(a),
+              B = box(b),
+              dx = b.x - a.x,
+              dy = mid(b) - mid(a),
+              ox = A[0] + B[0] - Math.abs(dx),
+              oy = A[1] + B[1] - Math.abs(dy);
+            if (ox <= 0 || oy <= 0) continue;
+            const wa =
+                a.kind === "core"
+                  ? 0
+                  : b.kind === "core"
+                    ? 1
+                    : active(a) === active(b)
+                      ? 0.5
+                      : active(a)
+                        ? 0.1
+                        : 0.9,
+              q = 0.22;
+            if (ox < oy) {
+              const m = (dx < 0 ? -1 : 1) * ox * q;
+              a.x -= m * wa;
+              b.x += m * (1 - wa);
+            } else {
+              const m = (dy < 0 ? -1 : 1) * oy * q;
+              a.y -= m * wa;
+              b.y += m * (1 - wa);
+            }
+          }
+    }
+    const frameOf = (L, max = 1.7) => {
+      let x0 = 1e9,
+        x1 = -1e9,
+        y0 = 1e9,
+        y1 = -1e9;
+      for (const n of L) {
+        const b = box(n);
+        x0 = Math.min(x0, n.x - b[0]);
+        x1 = Math.max(x1, n.x + b[0]);
+        y0 = Math.min(y0, mid(n) - b[1]);
+        y1 = Math.max(y1, mid(n) + b[1]);
+      }
+      return {
+        x: (x0 + x1) / 2,
+        y: (y0 + y1) / 2,
+        s: Math.min((W - 40) / (x1 - x0), (H - 40 - foot()) / (y1 - y0), max),
+      };
+    };
+    // Opens settled: tries several random starts and keeps the one that is large on screen and has short links.
+    function settle() {
+      const L = [...nodes.values()];
+      let best = null,
+        top = -1e9;
+      for (let r = 0; r < 16; r++) {
+        const hubs = L.filter((n) => n.kind === "hub"),
+          turn = Math.random() * TAU,
+          order = hubs.map(() => Math.random());
+        hubs
+          .map((n, i) => [order[i], n])
+          .sort((a, b) => a[0] - b[0])
+          .forEach(([, n], i) => {
+            const t = turn + (i * TAU) / hubs.length;
+            n.x = Math.cos(t) * 300 * Math.sqrt(W / H);
+            n.y = (Math.sin(t) * 300) / Math.sqrt(W / H);
+          });
+        for (const n of L) {
+          n.life = 1;
+          n.vx = n.vy = 0;
+          if (n.kind === "agent") {
+            const t = Math.random() * TAU,
+              o = n.to;
+            n.x = o.x * 1.3 + Math.cos(t) * 120;
+            n.y = o.y * 1.3 + Math.sin(t) * 80;
+          }
+        }
+        heat = 1;
+        for (let i = 0; i < 350; i++) physics();
+        let len = 0;
+        for (const n of L)
+          if (n.to && active(n)) len += Math.hypot(n.x - n.to.x, n.y - n.to.y);
+        const v = frameOf(L).s - len / L.filter(active).length / 900;
+        if (v > top) {
+          top = v;
+          best = L.map((n) => [n, n.x, n.y]);
+        }
+      }
+      for (const [n, x, y] of best) {
+        n.x = x;
+        n.y = y;
+        n.vx = n.vy = 0;
+      }
+      heat = 0.15;
+      Object.assign(cam, frameOf(L));
+    }
+    const hex = (x, y, r, rot = 0) => {
+      g.beginPath();
+      for (let i = 0; i < 6; i++)
+        g.lineTo(
+          x + Math.cos(rot + (i * TAU) / 6) * r,
+          y + Math.sin(rot + (i * TAU) / 6) * r,
+        );
+      g.closePath();
+    };
+    const glows = {};
+    function glow(x, y, r, c, al) {
+      let s = glows[c];
+      if (!s) {
+        s = glows[c] = document.createElement("canvas");
+        s.width = s.height = 128;
+        const q = s.getContext("2d"),
+          G = q.createRadialGradient(64, 64, 0, 64, 64, 64);
+        G.addColorStop(0, c + "cc");
+        G.addColorStop(0.3, c + "44");
+        G.addColorStop(1, c + "00");
+        q.fillStyle = G;
+        q.fillRect(0, 0, 128, 128);
+      }
+      g.globalAlpha = al;
+      g.globalCompositeOperation = "lighter";
+      g.drawImage(s, x - r, y - r, r * 2, r * 2);
+      g.globalCompositeOperation = "source-over";
+      g.globalAlpha = 1;
+    }
+    // Background: the dot matrix of devkit.one-dot.io, one dot per cell. Its picture is the light of the net itself.
+    const lamp = document.createElement("canvas"),
+      b = lamp.getContext("2d"),
+      CELL = 8,
+      DOTS = `precision mediump float;
+uniform vec2 size;uniform vec2 mouse;uniform float time;uniform sampler2D lamp;
+void main(){
+  vec2 cell=floor(gl_FragCoord.xy/8.),c=(cell+.5)*8.;vec3 s=texture2D(lamp,c/size).rgb;
+  float wave=sin(time*1.1+cell.x*.16+cell.y*.09)*sin(time*.7-cell.y*.13);
+  float l=dot(s,vec3(.299,.587,.114))*(1.+.35*wave)+(mouse.x<0.?0.:.35*(1.-smoothstep(0.,130.,distance(c,mouse))));
+  float r=mix(.07,.48,clamp(l,0.,1.))*8.,a=(1.-smoothstep(r-.75,r+.75,distance(gl_FragCoord.xy,c)))*mix(.25,1.,clamp(l,0.,1.));
+  gl_FragColor=vec4(.2*a*s/max(max(s.r,s.g),max(s.b,.001)),a);
+}`;
+    const dots = (() => {
+      const c = $("bg"),
+        w = c.getContext("webgl", {
+          alpha: true,
+          premultipliedAlpha: true,
+          antialias: false,
+          depth: false,
+        });
+      if (!w) return null;
+      const p = w.createProgram();
+      for (const [t, code] of [
+        [
+          w.VERTEX_SHADER,
+          "attribute vec2 position; void main() { gl_Position = vec4(position, 0.0, 1.0); }",
+        ],
+        [w.FRAGMENT_SHADER, DOTS],
+      ]) {
+        const q = w.createShader(t);
+        w.shaderSource(q, code);
+        w.compileShader(q);
+        if (!w.getShaderParameter(q, w.COMPILE_STATUS)) {
+          console.error(w.getShaderInfoLog(q));
+          return null;
+        }
+        w.attachShader(p, q);
+      }
+      w.linkProgram(p);
+      if (!w.getProgramParameter(p, w.LINK_STATUS)) return null;
+      w.useProgram(p);
+      w.bindBuffer(w.ARRAY_BUFFER, w.createBuffer());
+      w.bufferData(
+        w.ARRAY_BUFFER,
+        new Float32Array([-1, -1, 3, -1, -1, 3]),
+        w.STATIC_DRAW,
+      );
+      const a = w.getAttribLocation(p, "position"),
+        u = (n) => w.getUniformLocation(p, n);
+      w.enableVertexAttribArray(a);
+      w.vertexAttribPointer(a, 2, w.FLOAT, false, 0, 0);
+      w.bindTexture(w.TEXTURE_2D, w.createTexture());
+      w.pixelStorei(w.UNPACK_FLIP_Y_WEBGL, true);
+      for (const [k, v] of [
+        [w.TEXTURE_MIN_FILTER, w.LINEAR],
+        [w.TEXTURE_MAG_FILTER, w.LINEAR],
+        [w.TEXTURE_WRAP_S, w.CLAMP_TO_EDGE],
+        [w.TEXTURE_WRAP_T, w.CLAMP_TO_EDGE],
+      ])
+        w.texParameteri(w.TEXTURE_2D, k, v);
+      return () => {
+        if (w.isContextLost()) return;
+        if (c.width !== W || c.height !== H) {
+          c.width = W;
+          c.height = H;
+          w.viewport(0, 0, W, H);
+          w.uniform2f(u("size"), W, H);
+        }
+        w.texImage2D(w.TEXTURE_2D, 0, w.RGBA, w.RGBA, w.UNSIGNED_BYTE, lamp);
+        w.uniform1f(u("time"), now);
+        w.uniform2f(u("mouse"), mouse[0], H - mouse[1]);
+        w.drawArrays(w.TRIANGLES, 0, 3);
+      };
+    })();
+    const mouse = [-1, -1];
+    function light(L, fade) {
+      const w = Math.ceil(W / CELL),
+        h = Math.ceil(H / CELL);
+      if (lamp.width !== w || lamp.height !== h) {
+        lamp.width = w;
+        lamp.height = h;
+      }
+      b.setTransform(1, 0, 0, 1, 0, 0);
+      b.globalAlpha = 1;
+      b.globalCompositeOperation = "source-over";
+      b.fillStyle = "#101010";
+      b.fillRect(0, 0, w, h);
+      b.globalCompositeOperation = "lighter";
+      const z = cam.s / CELL,
+        [x0, y0] = center();
+      b.setTransform(z, 0, 0, z, x0 / CELL - cam.x * z, y0 / CELL - cam.y * z);
+      const spot = (x, y, R, c, al) => {
+        if (al < 0.01) return;
+        const G = b.createRadialGradient(x, y, 0, x, y, R);
+        G.addColorStop(0, c);
+        G.addColorStop(1, "#000");
+        b.globalAlpha = al;
+        b.fillStyle = G;
+        b.beginPath();
+        b.arc(x, y, R, 0, TAU);
+        b.fill();
+      };
+      spot(0, 0, 330, "#fafafa", (focus ? 0.1 : 0.24) + 0.06 * Math.sin(now));
+      for (const n of L) {
+        if (!active(n) || n.kind === "core") continue;
+        if (n.kind === "hub") {
+          if (n.count) spot(n.x, n.y, 190, "#fafafa", 0.24 * fade(n));
+          continue;
+        }
+        const q = st(n.a);
+        if (q === "needs" || q === "stopped")
+          spot(n.x, n.y, 210, INK[q], 0.75 * fade(n));
+        else if (!small(n))
+          spot(
+            n.x,
+            n.y,
+            q === "work" ? 200 : 110,
+            "#fafafa",
+            (q === "work" ? 0.4 + 0.1 * Math.sin(now * 2 + n.spin) : 0.14) *
+              fade(n),
+          );
+      }
+      // One wave per activity report, a wide one on entering a project, and a slow scan from the centre.
+      b.strokeStyle = "#fafafa";
+      const ring = (x, y, R, w, al) => {
+        for (const f of [1, 0.6, 0.25]) {
+          b.globalAlpha = al * 0.4;
+          b.lineWidth = w * f;
+          b.beginPath();
+          b.arc(x, y, R, 0, TAU);
+          b.stroke();
+        }
+      };
+      for (let i = waves.length; i--;) {
+        const w = waves[i];
+        w.t += w.far > 200 ? 0.028 : 0.04;
+        if (w.t >= 1) {
+          waves.splice(i, 1);
+          continue;
+        }
+        ring(
+          w.x,
+          w.y,
+          30 + w.t * w.far,
+          w.far > 200 ? 170 : 50,
+          (1 - w.t) * 0.6,
+        );
+      }
+      if (!calm && !focus) {
+        const t = (now % 9) / 6;
+        if (t < 1) ring(0, 0, 60 + t * 1100, 190, (1 - t) * 0.3);
+      }
+      dots?.();
+    }
+    const curve = (a, b) => [
+      (a.x + b.x) / 2 - (b.y - a.y) * 0.12,
+      (a.y + b.y) / 2 + (b.x - a.x) * 0.12,
+    ];
+    const at = (a, m, b, t) => [
+      (1 - t) ** 2 * a.x + 2 * (1 - t) * t * m[0] + t * t * b.x,
+      (1 - t) ** 2 * a.y + 2 * (1 - t) * t * m[1] + t * t * b.y,
+    ];
+    const F = 'system-ui,-apple-system,"Helvetica Neue",sans-serif';
+    function text(t, x, y, size, c, weight = 400) {
+      g.font = weight + " " + size + "px " + F;
+      g.lineWidth = size * 0.35;
+      g.lineJoin = "round";
+      g.strokeStyle = "#0a0a0a";
+      g.strokeText(t, x, y);
+      g.fillStyle = c;
+      g.fillText(t, x, y);
+    }
+    // Draws a logo of the given view size, centred on x, y.
+    function mark(p, x, y, size, cx, cy, view, c) {
+      g.save();
+      g.translate(x, y);
+      if (p) {
+        g.scale(size / view, size / view);
+        g.translate(-cx, -cy);
+        g.fillStyle = c;
+        g.fill(p);
+      } else {
+        hex(0, 0, size / 4);
+        g.fillStyle = c;
+        g.fill();
+      }
+      g.restore();
+    }
+    function wrap(t, n, max = 2) {
+      n = Math.floor(n);
+      const o = [""];
+      for (const w of t.split(/\s+/)) {
+        const l = (o.at(-1) + " " + w).trim();
+        if (l.length <= n || !o.at(-1)) o[o.length - 1] = l;
+        else o.push(w);
+      }
+      return o
+        .slice(0, max)
+        .map((l, i) =>
+          l.length > n || (i === max - 1 && o.length > max)
+            ? l.slice(0, n - 1).replace(/[\s,;:.]+$/, "") + " …"
+            : l,
+        );
+    }
+    const foot = () => 46,
+      center = () => [W / 2, (H - foot()) / 2];
+    const toWorld = (x, y) => {
+      const [a, b] = center();
+      return [(x - a) / cam.s + cam.x, (y - b) / cam.s + cam.y];
+    };
+    function camera(L) {
+      if (!auto && performance.now() - touched > AUTO) auto = true;
+      const view = focus ? frameOf(L.filter(seenIn), 2) : frameOf(L);
+      fitS = view.s;
+      if (auto) target = view;
+      if (target) {
+        const e = calm || (snap && auto) ? 1 : auto ? 0.1 : 0.19;
+        snap = false;
+        for (const q of ["x", "y", "s"]) cam[q] += (target[q] - cam[q]) * e;
+      }
+      // Like a map: past the full view the letters grow slower than the picture, so closer means more text.
+      const all = focus ? frameOf(L).s : fitS,
+        big = (q) => Math.max(1, Math.min(1.5, 1 / q));
+      near = cam.s / all;
+      k = near > 1 ? Math.max(0.15, big(all) * near ** -0.75) : big(cam.s);
+    }
+    function draw(t) {
+      now = calm ? 0 : t / 1000;
+      const L = [...nodes.values()];
+      if (L.length) camera(L);
+      g.clearRect(0, 0, W, H);
+      if (!L.length) return;
+      g.save();
+      g.translate(...center());
+      g.scale(cam.s, cam.s);
+      g.translate(-cam.x, -cam.y);
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      const dots = [],
+        taken = [];
+      const lit = hover && chain(hover),
+        fade = (n) => n.life * n.show * (!lit || lit.has(n) ? 1 : DIM);
+      for (const n of L) {
+        n.show ??= 1;
+        n.show += ((seenIn(n) ? 1 : DIM) - n.show) * (calm ? 1 : 0.23);
+      }
+      light(L, fade);
+      for (const n of L) {
+        if (!n.to) continue;
+        const m = curve(n.to, n),
+          on = n.kind === "hub" ? n.open > 0 : active(n),
+          q = n.a && st(n.a),
+          c = n.kind === "hub" ? "#8a8a8a" : INK[q];
+        const order = n.to.kind === "agent" && on; // bright with an arrow: ordered the work; thin: belongs to
+        g.globalAlpha = fade(n) * (order ? 0.85 : on ? 0.4 : 0.15);
+        g.strokeStyle = c;
+        g.lineWidth = order ? 2.2 : 1;
+        g.beginPath();
+        g.moveTo(n.to.x, n.to.y);
+        g.quadraticCurveTo(m[0], m[1], n.x, n.y);
+        g.stroke();
+        if (order) {
+          const d = Math.hypot(n.x - m[0], n.y - m[1]) || 1,
+            u = (n.x - m[0]) / d,
+            v = (n.y - m[1]) / d;
+          arrow(n.x - u * 36, n.y - v * 36, u, v, c);
+        }
+        g.globalAlpha = 1;
+        if (q === "work") {
+          const p = at(n.to, m, n, (now * 0.12 + n.spin) % 1);
+          glow(p[0], p[1], 9, c, fade(n) * 0.6);
+        }
+      }
+      // Bright pulses are real: one per activity report that Orca received.
+      for (let i = pulses.length; i--;) {
+        const q = pulses[i];
+        q.t += 0.036;
+        const T = q.n.to?.to ? [q.n, q.n.to] : [q.n],
+          n = T[Math.floor(q.t)];
+        if (!n?.to) {
+          pulses.splice(i, 1);
+          continue;
+        }
+        const p = at(n.to, curve(n.to, n), n, 1 - (q.t % 1));
+        glow(p[0], p[1], 13, C, 0.8 * q.n.show);
+        g.globalAlpha = q.n.show;
+        g.fillStyle = "#fff";
+        g.beginPath();
+        g.arc(p[0], p[1], 2.5, 0, TAU);
+        g.fill();
+        g.globalAlpha = 1;
+      }
+      for (const n of L) {
+        const pulse = 0.5 + 0.5 * Math.sin(now * 2 + n.spin);
+        if (n.kind === "core") {
+          const al = fade(n);
+          glow(0, 0, 120, "#8a8a8a", (0.45 + 0.2 * pulse) * al);
+          g.globalAlpha = al;
+          g.strokeStyle = "#fafafa";
+          g.lineWidth = 2;
+          hex(0, 0, 42, now * 0.15);
+          g.fillStyle = "#121212";
+          g.fill();
+          g.stroke();
+          g.globalAlpha = 0.4 * al;
+          hex(0, 0, 54, -now * 0.1);
+          g.stroke();
+          g.globalAlpha = al;
+          mark(DEVKIT, 0, 0, 44, 56, 56, 96, C);
+          text("devkit", 0, 70, 17, "#fff", 600);
+          g.globalAlpha = 1;
+          continue;
+        }
+        if (n.kind === "hub") {
+          planet(n, fade(n), pulse);
+          continue;
+        }
+        const a = n.a,
+          c = C;
+        if (!active(n)) {
+          g.globalAlpha = fade(n) * (a.mini ? 1 : 0.45);
+          if (a.mini) badge(st(a), n.x, n.y);
+          else {
+            hex(n.x, n.y, 6);
+            g.fillStyle = c;
+            g.fill();
+          }
+          dots.push(n);
+          g.globalAlpha = 1;
+          continue;
+        }
+        const q = st(a),
+          work = q === "work",
+          r = small(n) ? 17 : a.coordinator ? 31 : 25,
+          edge = INK[q];
+        // Only working agents glow and move; a waiting one breathes slowly, everything else stands still.
+        if (work || q === "needs" || q === "stopped")
+          glow(
+            n.x,
+            n.y,
+            60 + (work ? pulse * 12 : 14 + pulse * 30),
+            edge,
+            fade(n) * (q === "needs" ? 0.6 : 0.32),
+          );
+        g.globalAlpha = fade(n);
+        hex(n.x, n.y, r, Math.PI / 6);
+        g.fillStyle = work ? "#191c10" : q === "needs" ? "#2b3408" : "#121212";
+        g.fill();
+        g.strokeStyle = edge;
+        g.lineWidth = 2.5;
+        g.stroke();
+        if (work) {
+          g.beginPath();
+          g.arc(n.x, n.y, r + 8, now * 2.2 + n.spin, now * 2.2 + n.spin + 1.7);
+          g.stroke();
+        }
+        if (q === "wait") {
+          g.globalAlpha = fade(n) * (0.35 + 0.5 * pulse);
+          g.setLineDash([3, 6]);
+          g.lineWidth = 2;
+          g.beginPath();
+          g.arc(n.x, n.y, r + 8, 0, TAU);
+          g.stroke();
+          g.setLineDash([]);
+          g.globalAlpha = fade(n);
+        }
+        g.globalAlpha =
+          fade(n) * ({ work: 1, needs: 1, stopped: 1, wait: 0.75 }[q] || 0.5);
+        mark(
+          LOGO[a.runtime],
+          n.x,
+          n.y,
+          small(n) ? 15 : a.coordinator ? 28 : 23,
+          12,
+          12,
+          24,
+          BRAND[a.runtime] || C,
+        );
+        g.globalAlpha = fade(n);
+        badge(q, n.x + r * 0.8, n.y + r * 0.75);
+        const rich = near > 1.5 || hover === n,
+          tiny = small(n),
+          row = (t, size, c, weight) => {
+            text(t, n.x, y, size * k, c, weight);
+            y += (size + 3) * k;
+          };
+        let y = n.y + r + (tiny ? 6 : 12) + (tiny ? 9 : 7) * k;
+        for (const l of wrap(
+          a.title,
+          (tiny ? 22 : 24) / k,
+          rich ? 4 : tiny ? 2 : 3,
+        ))
+          row(l, tiny ? 12 : 14, tiny ? "#a3a3a3" : "#fff", 500);
+        row(doing(a), tiny ? 11 : 13, q === "lost" ? "#8a8a8a" : edge);
+        if (rich && a.message)
+          for (const t of wrap(a.message, Math.min(60, 34 / k), 6))
+            row(t, 12, "#c4c4c4");
+        if (rich)
+          row(
+            [
+              role(a),
+              machine(a.host),
+              n.away ? a.project : "",
+              a.issue ? "Issue " + a.issue : "",
+              a.pr ? "PR " + a.pr : "",
+            ]
+              .filter(Boolean)
+              .join(", "),
+            tiny ? 11 : 12,
+            "#a3a3a3",
+          );
+        taken.push([
+          n.x,
+          (n.y - r + y) / 2,
+          tiny ? 60 : 100,
+          (y - n.y + r) / 2,
+        ]);
+        g.globalAlpha = 1;
+      }
+      // Names of the small signs appear as soon as the zoom leaves room for them.
+      for (const n of dots) {
+        const a = n.a,
+          f = 12 / cam.s,
+          l = wrap(a.title, 30, hover === n ? 3 : 2),
+          w = Math.max(...l.map((t) => t.length), doing(a).length) * f * 0.29,
+          h = (l.length + 1) * f * 0.65,
+          cy = n.y + 10 + h;
+        if (
+          hover !== n &&
+          (near < 1.5 ||
+            taken.some(
+              (q) =>
+                Math.abs(q[0] - n.x) < q[2] + w &&
+                Math.abs(q[1] - cy) < q[3] + h,
+            ) ||
+            dots.some(
+              (q) =>
+                q !== n &&
+                Math.abs(q.x - n.x) < w + 8 &&
+                Math.abs(q.y - cy) < h + 8,
+            ))
+        )
+          continue;
+        taken.push([n.x, cy, w, h]);
+        g.globalAlpha = fade(n);
+        let y = n.y + 10 + f * 0.7;
+        for (const t of l) {
+          text(t, n.x, y, f, "#d0d0d0", 500);
+          y += f * 1.3;
+        }
+        text(doing(a), n.x, y, f * 0.92, INK[st(a)]);
+        g.globalAlpha = 1;
+      }
+      for (let i = bursts.length; i--;) {
+        const b = bursts[i];
+        b.t += 0.032;
+        if (b.t > 1.4) {
+          bursts.splice(i, 1);
+          continue;
+        }
+        g.globalAlpha = Math.max(0, 1 - b.t / 1.4) * (b.n.show ?? 1);
+        g.strokeStyle = b.c;
+        g.lineWidth = 3;
+        hex(b.n.x, b.n.y, 30 + b.t * 110, Math.PI / 6);
+        g.stroke();
+        if (b.c === LIME)
+          for (let i = 0; i < 14; i++) {
+            const q = (i * TAU) / 14 + b.n.spin,
+              d = 30 + Math.sqrt(b.t) * (70 + (i % 3) * 25);
+            g.fillStyle = LIME;
+            g.beginPath();
+            g.arc(
+              b.n.x + Math.cos(q) * d,
+              b.n.y + Math.sin(q) * d + b.t * b.t * 20,
+              2.5,
+              0,
+              TAU,
+            );
+            g.fill();
+          }
+        g.globalAlpha = 1;
+      }
+      g.restore();
+      if (focus || !auto) {
+        g.fillStyle = "#0a0a0ae6";
+        g.fillRect(0, H - foot(), W, foot());
+      }
+      legend();
+      $("fit").textContent =
+        (auto ? 100 : Math.round((cam.s / fitS) * 100)) + " %";
+      if (note && performance.now() < note.until)
+        text(
+          note.text,
+          W / 2,
+          H - 66,
+          16,
+          note.ok ? "#fafafa" : "#f66f81",
+          600,
+        );
+      const w = stale();
+      if (w) {
+        g.textAlign = "left";
+        text(w, 24, 28, 14, "#f66f81");
+        g.textAlign = "center";
+      }
+    }
+    // A project is a planet: the number runs right now, the ring has one piece per open agent in the colour of its state.
+    function planet(n, al, pulse) {
+      const on = n.open > 0,
+        R = on ? 27 : 9;
+      if (n.count) glow(n.x, n.y, 70 + 6 * pulse, "#8a8a8a", 0.25 * al);
+      g.globalAlpha = al * (on ? 1 : 0.55);
+      const G = g.createRadialGradient(
+        n.x - R * 0.4,
+        n.y - R * 0.5,
+        R * 0.1,
+        n.x,
+        n.y,
+        R,
+      );
+      G.addColorStop(0, n.count ? "#5a5a5a" : "#333333");
+      G.addColorStop(1, "#121212");
+      g.fillStyle = G;
+      g.beginPath();
+      g.arc(n.x, n.y, R, 0, TAU);
+      g.fill();
+      g.strokeStyle = "#5a5a5a";
+      g.lineWidth = 1;
+      g.stroke();
+      if (on) {
+        const N = n.ring.length,
+          gap = N > 1 ? Math.min(0.12, 1.6 / N) : 0,
+          turn = now * 0.08 + n.spin;
+        g.lineWidth = 4;
+        n.ring.forEach((q, i) => {
+          g.strokeStyle = INK[q];
+          g.globalAlpha = al * (q === "idle" ? 0.55 : 1);
+          g.beginPath();
+          g.arc(
+            n.x,
+            n.y,
+            R + 8,
+            turn + (i * TAU) / N + gap / 2,
+            turn + ((i + 1) * TAU) / N - gap / 2,
+          );
+          g.stroke();
+        });
+        g.globalAlpha = al;
+      }
+      if (n.count) text(n.count, n.x, n.y + 1, 20, "#fff", 700);
+      text(
+        n.label,
+        n.x,
+        n.y + (on ? 52 : 22),
+        (on ? 17 : 12) * Math.min(k, 1.25),
+        on ? "#fafafa" : "#a3a3a3",
+        on ? 600 : 400,
+      );
+      g.globalAlpha = 1;
+    }
+    function arrow(x, y, u, v, c) {
+      g.fillStyle = c;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x - u * 11 - v * 5.5, y - v * 11 + u * 5.5);
+      g.lineTo(x - u * 11 + v * 5.5, y - v * 11 - u * 5.5);
+      g.closePath();
+      g.fill();
+    }
+    // Says what the picture is, for people who see it for the first time.
+    const KEY = [
+        ["work", "arbeitet"],
+        ["wait", "wartet"],
+        ["needs", "braucht dich"],
+        ["stopped", "gestoppt"],
+        ["idle", "ohne Auftrag"],
+      ],
+      RUNS = [
+        ["claude", "Claude"],
+        ["pi", "Pi"],
+        ["codex", "Codex"],
+      ];
+    function legend() {
+      const n = {},
+        live = {};
+      for (const q of nodes.values())
+        if (q.a && q.seen && seenIn(q)) {
+          const z = st(q.a);
+          n[z] = (n[z] || 0) + 1;
+          if (z !== "done") live[q.a.runtime] = (live[q.a.runtime] || 0) + 1;
+        }
+      g.textAlign = "left";
+      const y = H - 23,
+        wide = W > 1150;
+      let x = 20;
+      const say = (t, c, gap) => {
+        text(t, x, y + 1, 12, c);
+        x += g.measureText(t).width + gap;
+      };
+      g.globalAlpha = 0.75;
+      if (W > 1500)
+        say("Woran unsere KI-Agents gerade arbeiten", "#a3a3a3", 26);
+      for (const [q, t] of KEY) {
+        if (!n[q] && q !== "work") continue;
+        g.save();
+        g.translate(x + 6, y - 1);
+        g.scale(0.75, 0.75);
+        if (q === "work") {
+          g.strokeStyle = INK.work;
+          g.lineWidth = 2.5;
+          hex(0, 0, 8, Math.PI / 6);
+          g.stroke();
+        } else badge(q, 0, 0);
+        g.restore();
+        x += 18;
+        say(
+          (n[q] || 0) + " " + t,
+          q === "needs" || q === "stopped" || q === "work" ? INK[q] : "#a3a3a3",
+          16,
+        );
+      }
+      if (wide) {
+        g.strokeStyle = "#a3a3a3";
+        g.lineWidth = 1.5;
+        g.beginPath();
+        g.moveTo(x + 4, y - 1);
+        g.lineTo(x + 18, y - 1);
+        g.stroke();
+        arrow(x + 24, y - 1, 0.7, 0, "#a3a3a3");
+        x += 32;
+        say("gibt Auftrag", "#a3a3a3", 26);
+      }
+      if (W > 700)
+        for (const [q, t] of RUNS) {
+          mark(LOGO[q], x + 6, y - 1, 12, 12, 12, 24, BRAND[q] || C);
+          x += 18;
+          say(t + " " + (live[q] || 0), "#a3a3a3", 14);
+        }
+      g.globalAlpha = 1;
+      g.textAlign = "center";
+    }
+    // Shape as well as colour, so the state is readable from a distance and without colour vision.
+    function badge(q, x, y) {
+      if (q === "work") return;
+      g.fillStyle = "#0a0a0a";
+      g.beginPath();
+      g.arc(x, y, 10, 0, TAU);
+      g.fill();
+      g.fillStyle = INK[q];
+      if (q === "needs") {
+        g.beginPath();
+        g.arc(x, y, 8, 0, TAU);
+        g.fill();
+        g.fillStyle = "#0a0a0a";
+        g.fillRect(x - 1.2, y - 5, 2.4, 6);
+        g.fillRect(x - 1.2, y + 2.4, 2.4, 2.4);
+      } else if (q === "idle") {
+        g.fillRect(x - 4, y - 5, 3, 10);
+        g.fillRect(x + 1, y - 5, 3, 10);
+      } else if (q === "stopped") g.fillRect(x - 5, y - 5, 10, 10);
+      else if (q === "lost") g.fillRect(x - 5, y - 1.2, 10, 2.4);
+      else {
+        g.strokeStyle = INK[q];
+        g.lineWidth = 1.8;
+        g.beginPath();
+        g.arc(x, y, 6.5, 0, TAU);
+        g.moveTo(x, y - 4);
+        g.lineTo(x, y);
+        g.lineTo(x + 3, y + 1.5);
+        g.stroke();
+      }
+    }
+    // The node, everything above it and everything it ordered.
+    const chain = (n) => {
+      const o = new Set([...nodes.values()].filter((q) => below(q, n)));
+      for (let q = n; q; q = q.to) o.add(q);
+      return o;
+    };
+    const below = (q, n) => {
+      for (; q; q = q.to) if (q === n) return true;
+      return false;
+    };
+    function pick(x, y) {
+      const [a, b] = toWorld(x, y);
+      let best = null,
+        bd = 1e9;
+      for (const n of nodes.values())
+        if (n.kind !== "core" && (n.kind === "agent" || n.open)) {
+          const d = Math.hypot(n.x - a, n.y - b);
+          if (d < (active(n) ? 44 : 14) && d < bd) {
+            best = n;
+            bd = d;
+          }
+        }
+      return best;
+    }
+    let hover = null,
+      note = null,
+      opening = false,
+      focus = null,
+      fitS = 1;
+    const DIM = 0.42; // the others step back, they do not vanish
+    const root = (n) => {
+        while (n.kind === "agent") n = n.to;
+        return n;
+      },
+      seenIn = (n) => !focus || root(n) === focus;
+    function enter(h) {
+      focus = h && h !== focus && h.open ? h : null;
+      $("back").hidden = !focus;
+      auto = true;
+      hover = null;
+      if (h) waves.push({ x: h.x, y: h.y, t: 0, far: 900 });
+    }
+    const say = (text, ok, ms) => {
+      note = { text, ok, until: performance.now() + ms };
+    };
+    async function open(n) {
+      if (opening) return;
+      opening = true;
+      say("Öffne " + n.a.title + " …", true, 2e4);
+      try {
+        const r = await api("open", { id: n.id });
+        say(r.message, r.ok, 4e3);
+      } catch (e) {
+        console.error(e);
+        say("Orca antwortet nicht", false, 4e3);
+      }
+      opening = false;
+    }
+    // Navigation. Any input switches the automatic view off; it returns after 90 s without input and selection.
+    function move() {
+      auto = false;
+      target = null;
+      touched = performance.now();
+    }
+    function zoom(f, x, y) {
+      const s = Math.max(0.2, Math.min(8, cam.s * f)),
+        [a, b] = center(),
+        p = toWorld(x, y);
+      move();
+      cam.s = s;
+      cam.x = p[0] - (x - a) / s;
+      cam.y = p[1] - (y - b) / s;
+    }
+    let held = null,
+      moved = 0;
+    cv.onpointerdown = (e) => {
+      cv.setPointerCapture(e.pointerId);
+      held = [e.clientX, e.clientY];
+      moved = 0;
+    };
+    cv.onpointermove = (e) => {
+      mouse[0] = e.clientX;
+      mouse[1] = e.clientY;
+      if (!held) {
+        hover = pick(e.clientX, e.clientY);
+        cv.style.cursor = hover ? "pointer" : "";
+        return;
+      }
+      const dx = e.clientX - held[0],
+        dy = e.clientY - held[1];
+      held = [e.clientX, e.clientY];
+      moved += Math.abs(dx) + Math.abs(dy);
+      if (moved < 5) return;
+      cv.classList.add("drag");
+      move();
+      cam.x -= dx / cam.s;
+      cam.y -= dy / cam.s;
+    };
+    cv.onpointerup = (e) => {
+      const click =
+        held && moved < 5 && e.button === 0 && pick(e.clientX, e.clientY);
+      held = null;
+      cv.classList.remove("drag");
+      if (click)
+        click.kind === "hub" || !seenIn(click)
+          ? enter(root(click))
+          : open(click);
+    };
+    cv.onpointerleave = () => {
+      hover = null;
+      mouse[0] = -1;
+    };
+    cv.onpointercancel = () => {
+      held = null;
+      cv.classList.remove("drag");
+    };
+    cv.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        zoom(
+          Math.exp(
+            -Math.max(-60, Math.min(60, e.deltaY)) *
+              (e.ctrlKey ? 0.012 : 0.004),
+          ),
+          e.clientX,
+          e.clientY,
+        );
+      },
+      { passive: false },
+    );
+    const choice = $("agent");
+    choice.onfocus = () => {
+      const id = choice.value;
+      choice.replaceChildren(
+        new Option("Agent auswählen", ""),
+        ...(state?.agents ?? []).map(
+          (a) =>
+            new Option(
+              a.project + " · " + machine(a.host) + " · " + a.title,
+              a.id,
+            ),
+        ),
+      );
+      choice.value = id;
+    };
+    $("show").onclick = () => {
+      const n = nodes.get(choice.value);
+      if (n?.seen && n.kind === "agent") void open(n);
+    };
+    const fit = () => {
+        auto = true;
+      },
+      step = (f) => zoom(f, ...center());
+    $("fit").onclick = fit;
+    $("in").onclick = () => step(1.3);
+    $("out").onclick = () => step(1 / 1.3);
+    $("back").onclick = () => enter(null);
+    if (document.fullscreenEnabled) {
+      $("full").hidden = false;
+      $("full").onclick = () =>
+        document.fullscreenElement
+          ? document.exitFullscreen()
+          : document.documentElement.requestFullscreen();
+    }
+    cv.ondblclick = (e) => {
+      if (!pick(e.clientX, e.clientY)) fit();
+    };
+    addEventListener("keydown", (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest?.("#bar"))
+        return;
+      const d = 60 / cam.s,
+        m = {
+          ArrowLeft: [-d, 0],
+          ArrowRight: [d, 0],
+          ArrowUp: [0, -d],
+          ArrowDown: [0, d],
+        }[e.key];
+      if (m) {
+        e.preventDefault();
+        move();
+        cam.x += m[0];
+        cam.y += m[1];
+      } else if (e.key === "+") step(1.3);
+      else if (e.key === "-") step(1 / 1.3);
+      else if (e.key === "0") fit();
+      else if (e.key === "Escape") enter(null);
+    });
+    // 30 pictures a second are enough for a screen that is always on; a resting net skips the second layout step.
+    let last = 0;
+    function frame(t) {
+      requestAnimationFrame(frame);
+      if (t - last < 30) return;
+      last = t;
+      physics();
+      if (heat > 0.02) physics();
+      draw(t);
+    }
+    poll();
+    requestAnimationFrame(frame);
+  </script>
+</html>

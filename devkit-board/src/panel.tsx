@@ -215,6 +215,12 @@ const browse = async (url: string) => {
   if (origin === generation) set(note, answer.opened || answer.reason === 'cancelled' ? null : 'Die Seite ließ sich nicht öffnen: ' + (answer.reason ?? 'unbekannt'))
 }
 
+const openNet = async () => {
+  const net = await plugin.request('net.open').catch((e) => ({ url: null, message: text(e) }))
+  if (net.url) await browse(net.url)
+  else set(note, 'Das Agent-Netz startet nicht: ' + net.message)
+}
+
 export function setup(ctx: PanelContext): void {
   let known: string | null | undefined
   emptied = false
@@ -275,15 +281,6 @@ const STATUS_TITLE: Record<string, string> = {
 
 type ItemProps = { icon: IconName; title: string; help?: string; value?: string; tone?: Tone; note?: string; onPress?: Press; go?: boolean; children?: OrcaNode }
 
-/** "vor 16 Min.", "vor 3 h", "vor 2 Tagen": one style for every age. */
-function ago(at: number): string {
-  const min = Math.max(0, Math.floor((Date.now() - at) / 60_000))
-  if (min < 1) return 'gerade eben'
-  if (min < 60) return 'vor ' + min + ' Min.'
-  const h = Math.floor(min / 60)
-  return h < 24 ? 'vor ' + h + ' h' : 'vor ' + Math.floor(h / 24) + (h < 48 ? ' Tag' : ' Tagen')
-}
-
 /** Icon, label and optional helper on the left; muted value, control and chevron on the right. */
 function Item({ icon, title, help, value, tone, note, onPress, go, children }: ItemProps) {
   return (
@@ -319,7 +316,7 @@ function StatusSection({ s, failed, working }: { s: BoardStatus | null; failed: 
     ...(m.limited ? [{ m, text: 'Limit erreicht', tone: 'warning' as Tone }] : [])
   ])
   const problems = s.items.length + readings.length
-  const summary = !s.enabled ? 'devkit ist aus' : problems ? problems + (problems === 1 ? ' Punkt braucht dich' : ' Punkte brauchen dich') : failed ? 'Stand veraltet' : 'devkit ist bereit'
+  const summary = problems ? problems + (problems === 1 ? ' Punkt braucht dich' : ' Punkte brauchen dich') : failed ? 'Stand veraltet' : 'devkit ist bereit'
   return (
     <Stack gap="xs">
       {failed ? (
@@ -329,7 +326,7 @@ function StatusSection({ s, failed, working }: { s: BoardStatus | null; failed: 
         </Callout>
       ) : null}
       <Section title="Systemstatus">
-        <Item icon={problems || !s.enabled || failed ? 'warning' : 'check'} title={summary} help={s.checkedAt === null ? 'Noch keine Prüfung' : 'Geprüft ' + ago(s.checkedAt)} />
+        <Item icon={problems || failed ? 'warning' : 'check'} title={summary} />
         {s.items.map((i) => (
           <Item key={i.id} icon="warning" title={STATUS_TITLE[i.id] ?? i.title} tone="warning"
             help={i.runnable && i.id === 'missing_tools' && missing ? 'Fehlt: ' + missing : undefined}
@@ -816,7 +813,7 @@ function DevkitSettingsRows() {
 function Settings({ s, working }: { s: BoardStatus; working: string | null }) {
   const { cfg, toggle } = settingsControls(working)
   const ready = cfg && !cfg.error
-  const state = !s.enabled ? 'devkit ist aus' : s.stagedVersion ? 'Update bereit' : s.items.some((i) => i.id === 'update') ? 'Update fällig' : 'Aktuell'
+  const state = s.stagedVersion ? 'Update bereit' : s.items.some((i) => i.id === 'update') ? 'Update fällig' : 'Aktuell'
   const update = s.items.find((i) => i.id === 'update' && i.runnable)
   return (
     <Box gap="lg" paddingY="sm">
@@ -854,7 +851,10 @@ function Header({ s, working }: { s: BoardStatus | null; working: string | null 
           {project || s ? <Text size="xs" muted truncate>{[project, s && short(s.version)].filter(Boolean).join(' · ')}</Text> : null}
         </Box>
       </Box>
-      <IconButton icon="refresh" label="Aktualisieren" tooltip="Board aktualisieren" variant="ghost" disabled={working !== null} onPress={() => { void load(); void loadSpecs(); void loadIssues() }} />
+      <Row gap="xs">
+        <IconButton icon="activity" label="Agent-Netz" tooltip="Agent-Netz im Browser öffnen: alle Agents live" variant="ghost" onPress={() => void openNet()} />
+        <IconButton icon="refresh" label="Aktualisieren" tooltip="Board aktualisieren" variant="ghost" disabled={working !== null} onPress={() => { void load(); void loadSpecs(); void loadIssues() }} />
+      </Row>
     </Box>
   )
 }

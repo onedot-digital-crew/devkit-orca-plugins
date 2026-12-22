@@ -5,6 +5,7 @@ import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit } from './exec'
 import { sourceLabel, type BoardModelChoice, type BoardRunView, type BoardStatus, type DevkitEffective, type DevkitSettings, type DevkitWrite, type ModelTier, type Snapshot } from './protocol'
+import { activateNet, stopNet } from './net-server'
 import activateSpecs from './specs-worker'
 import { activeWorkspace, catalog, isLocal, launchModel, modelArgs, openTerminal, orca as cli, projectKey, readProject, readRun, RUNTIMES, TIERS } from './work'
 
@@ -132,11 +133,9 @@ function readSettings() {
 
 /** The part of `devkit status --json` the Board reads. */
 type Raw = {
-  enabled?: boolean
   version?: string
   staged_version?: string | null
   channel?: string
-  last_check_age_secs?: number | null
   items?: { id: string; title: string; command: string[] }[]
   tools?: { name: string; installed?: boolean; outdated?: boolean }[]
   model_health?: { runtime: string; active?: boolean; provider?: string | null; model?: string | null; logged_in?: boolean | null; quota?: string }[]
@@ -157,11 +156,9 @@ function project(raw: Raw) {
   }
   return {
     error: null as string | null,
-    enabled: raw.enabled !== false,
     version: raw.version ?? '',
     stagedVersion: raw.staged_version ?? null,
     channel: raw.channel ?? '',
-    checkedAt: raw.last_check_age_secs == null ? null : Date.now() - raw.last_check_age_secs * 1000,
     items: (raw.items ?? []).filter((i) => !skipLogin(i.id)).map((i) => {
       // Older devkit status rows can lack a command; an empty one hides the terminal line instead of crashing Setup.
       const command = Array.isArray(i.command) && i.command.every((c) => typeof c === 'string') ? i.command : []
@@ -277,7 +274,7 @@ const NOTIFIED = 'notified'
 const STARTING = 120_000
 
 /** The Run view of the active workspace: stored as the next first paint, mirrored in the status bar, announced once per question. */
-function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardModelChoice | undefined>): void {
+function activateRun(orca: OrcaWorkerApi): void {
   const launched = new Map<string, number>()
   let reading: Promise<BoardRunView> | undefined
   let bar = ''
@@ -374,9 +371,14 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
       }
       if (!isLocal(active)) throw new Error('Den Coordinator auf dem Host des Projekts starten.')
       const target = JSON.parse(await devkit(['settings', 'coordinator-target'], 30_000, active.path))
-      if (!['claude', 'codex', 'pi'].includes(target?.runtime) || target?.surface !== 'terminal') throw new Error('Ungültiges Coordinator-Startziel.')
-      const choice = target.runtime === 'claude' ? await implementation() : undefined
-      const args = choice?.runtime === target.runtime ? await modelArgs(choice, active.path) : ['--agent', target.runtime]
+      if (!['claude', 'codex', 'pi'].includes(target?.runtime) || target?.surface !== 'terminal' ||
+          !(target.model === null || (typeof target.model === 'string' && target.model)) ||
+          !(target.effort === null || (target.model && typeof target.effort === 'string' && target.effort))) {
+        throw new Error('Ungültiges Coordinator-Startziel.')
+      }
+      const args = ['--agent', target.runtime]
+      if (target.model !== null) args.push('--model', target.model)
+      if (target.effort !== null) args.push('--effort', target.effort)
       if ((await activeWorkspace())?.id !== workspaceId) throw new Error(changed)
       attempted = true
       await launchModel(args, active.path, workspaceId, '/coordinate already launched to the resolved target; continue with Run discovery, not another launch.')
@@ -394,7 +396,7 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
   // Orca's own CLI shows a panel; the worker API has no call for it.
   orca.commands.register('open-board', async () => {
     try {
-      await cli(['plugin', 'open', 'onedot.devkit-board', '--panel', 'board'])
+      await cli(['plugin', 'open', 'onedot-digital-crew.devkit-board', '--panel', 'board'])
     } catch (error) {
       orca.log('open-board: ' + message(error))
     }
@@ -412,10 +414,21 @@ function activateRun(orca: OrcaWorkerApi, implementation: () => Promise<BoardMod
   })
 }
 
+export const deactivate = stopNet
+
 export default function activate(orca: OrcaWorkerApi): void {
   const implementation = () => storedChoice(orca, 'implement', () => legacyChoice(readOverlay().models, 'implement'))
   activateSpecs(orca, implementation)
-  activateRun(orca, implementation)
+  activateRun(orca)
+  const net = activateNet(orca)
+  net.catch((error) => orca.log('net: ' + message(error)))
+  orca.panels.handle('net.open', async () => {
+    try {
+      return { url: await (await net)(), message: '' }
+    } catch (error) {
+      return { url: null, message: message(error) }
+    }
+  })
   orca.hooks.on('agent.launch.before', (event, next) => {
     if (event.agent !== 'claude' && event.agent !== 'claude-agent-teams') return
     const setting = get(readOverlay().saved, 'code_mode') ?? display(get(readConfig(join(home(), USER_CONFIG)), 'code_mode'), '')

@@ -4,12 +4,9 @@ export type BoardStatus = {
   workspaceId?: string | null
   /** Why the status is missing; the other fields are then empty. */
   error: string | null
-  enabled: boolean
   version: string
   stagedVersion: string | null
   channel: string
-  /** When devkit last checked for updates (epoch ms); null when never. */
-  checkedAt: number | null
   items: { id: string; title: string; command: string[]; runnable: boolean }[]
   tools: { name: string; installed: boolean; outdated: boolean }[]
   /** Per runtime, measured for its implement provider and model only. */
@@ -111,5 +108,7 @@ declare module 'orca' {
     'board.devkit.set': { input: DevkitWrite; output: { ok: boolean; overridden?: boolean; message: string; settings: DevkitSettings | null } }
     /** Shows the terminal of a card or the coordinator. */
     'board.open': { input: { terminal: string }; output: { ok: boolean; message: string } }
+    /** Starts the agent net and answers with its address on this computer. */
+    'net.open': { output: { url: string | null; message: string } }
   }
 }

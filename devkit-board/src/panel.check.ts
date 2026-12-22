@@ -13,8 +13,8 @@ const tiers = [
   { tier: 'review', source: 'override', effective: opus, choices: [sol, terra, opus] }
 ]
 const status = (extra: Record<string, unknown>) => ({
-  error: null, enabled: true, version: '0.81.2', stagedVersion: null, channel: 'latest',
-  checkedAt: Date.now() - 7 * 60_000, items: [], tools: [{ name: 'jq', installed: true, outdated: false }],
+  error: null, version: '0.81.2', stagedVersion: null, channel: 'latest',
+  items: [], tools: [{ name: 'jq', installed: true, outdated: false }],
   models: [
     { runtime: 'claude', provider: 'anthropic', model: 'opus', loggedIn: true, limited: false },
     { runtime: 'codex', provider: 'openai-codex', model: 'gpt-6.1-terra', loggedIn: true, limited: false },

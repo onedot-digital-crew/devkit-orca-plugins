@@ -65,7 +65,7 @@ const clusters = (issue: IssueRow) => issue.labels.filter((l) => l.startsWith('c
 // wontfix stays a visible chip: it is a triage decision the owner must see.
 /** Label tones as in the Pen reference: bug red, friction amber, cluster blue, everything else neutral. */
 const labelTone = (l: string): Tone | undefined => (l === 'bug' || l === 'wontfix' ? 'danger' : l === 'friction' ? 'warning' : l.startsWith('cluster:') ? 'accent' : undefined)
-const states = ['ready-for-agent', 'ready-for-human', 'needs-info', 'needs-triage']
+const states = ['ready-for-agent', 'ready-for-coordinator', 'ready-for-human', 'needs-triage', 'needs-info']
 const chips = (issue: IssueRow) => issue.labels.filter((l) => !states.includes(l) && !l.startsWith('cluster:'))
 const GROUP_TONE: Record<Group, Tone> = { needs: 'warning', running: 'accent', ready: 'success', triage: 'neutral' }
 type Group = 'needs' | 'running' | 'ready' | 'triage'
@@ -78,7 +78,7 @@ const stillTicked = (v: IssuesView) => {
   return shared.length ? kept.map((i) => i.number) : []
 }
 /** Only issues the coordinator may pick up start, alone or bundled; the owner's own issues only open. */
-const startable = (i?: IssueRow) => !!i && groupOf(i) !== 'running' && groupOf(i) !== 'needs' && !i.labels.includes('wontfix')
+const startable = (i?: IssueRow) => !!i && groupOf(i) !== 'running' && groupOf(i) !== 'needs' && !i.labels.some((label) => label === 'wontfix' || label === 'ready-for-coordinator')
 const groups: { id: Group; title: string; tone: Tone; open: boolean }[] = [
   { id: 'needs', title: 'Braucht dich', tone: 'warning', open: true },
   { id: 'running', title: 'Läuft', tone: 'accent', open: true },

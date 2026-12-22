@@ -1,6 +1,8 @@
 // The coordinator Run and project info: workspaces from Orca's plugin host API, Runs and dispatches from the Orca CLI.
 // A missing gh leaves the cards on Umsetzen; a failed Orca read is reported beside the last data, never instead of it.
-import { readFile, readdir } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, readFile, readdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { devkit, run } from './exec'
@@ -42,27 +44,53 @@ async function environment(selector: string, workspace: { hostId: string | null 
   throw new Error('Die Orca-Umgebung passt nicht zum aktiven Workspace.')
 }
 
-/** Orca's run-list is global. Only a coordinator terminal in this project proves membership. */
-export async function target(settings: Settings, scope: Awaited<ReturnType<typeof projectScope>>) {
-  if (!scope.active) return null
-  const env = ['--environment', await environment(settings.environment, scope.active)]
-  const terminals = new Map((await Promise.all(scope.members.map(async (w) => {
-    const page = await host.call('terminal.list', { workspaceId: w.id })
-    return complete(page, 'terminal.list').terminals.map((t) => [t.id, w] as const)
-  }))).flat())
-  if (!terminals.size) return null
-  type Run = { id: string; objective?: string; coordinator_handle?: string | null; created_at?: string }
+// Native run-list hides the Chat session ID. Use the /coordinate binding marker
+// and verify its session in Orca on the same host, not the Run objective.
+async function chatHolder(id: string, scope: ProjectScope, env: string[]) {
+  if (!/^run_[a-zA-Z0-9_-]+$/.test(id)) return null
+  const path = join(homedir(), '.cache/devkit/coordinate', id + '.json')
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error) => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (!file) return null
+  const invalid = () => new Error('Coordinator-Chat für ' + id + ' konnte nicht bestätigt werden.')
+  let marker
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || stat.size > 4096) throw invalid()
+    marker = JSON.parse(await file.readFile('utf8'))
+  } finally {
+    await file.close()
+  }
+  if (typeof marker?.workspaceId !== 'string' || !marker.workspaceId) throw invalid()
+  const workspace = scope.members.find((w) => w.id === marker.workspaceId)
+  if (!workspace) return null
+  if (marker.runId !== id || typeof marker.agentSessionId !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(marker.agentSessionId)) throw invalid()
+  const selector = workspace.id.startsWith('folder:') ? workspace.id : 'id:' + workspace.id
+  type Agent = { orcaSessionId: string; worktreeId: string; kind: string; agent?: string }
+  const page = await orca<{ agents: Agent[] }>(['agent', 'list', '--worktree', selector, ...env])
+  const matches = complete(page, 'agent list').agents.filter((a) =>
+    a.kind === 'chat' && a.worktreeId === workspace.id && a.orcaSessionId === marker.agentSessionId)
+  if (matches.length !== 1) throw invalid()
+  return { workspace, agent: matches[0].agent }
+}
+
+type Run = { id: string; objective?: string; coordinator_handle?: string | null; created_at?: string }
+type ProjectScope = Awaited<ReturnType<typeof projectScope>>
+type Workspace = ProjectScope['members'][number]
+type Holder = { run: string; env: string[]; objective?: string; created?: string; terminal: string | null; workspace: Workspace; agent?: string }
+
+async function* candidateRuns(env: string[], selected: string) {
   const seen = new Set<string>()
-  const found: Run[] = []
   let cursor: string | undefined
   do {
     const page = await orca<{ runs: Run[]; nextCursor?: unknown }>([
       'orchestration', 'run-list', '--full', '--limit', '100', ...(cursor ? ['--cursor', cursor] : []), ...env
     ])
     const { nextCursor, ...rest } = page
-    complete(rest, 'run-list')
-    found.push(...page.runs.filter((r) => r.coordinator_handle && terminals.has(r.coordinator_handle) &&
-      (!settings.run || settings.run === r.id) && !r.objective?.startsWith('review:') && !REVIEW_SEAT.test(r.objective ?? '')))
+    yield* complete(rest, 'run-list').runs.filter((r) =>
+      (!selected || selected === r.id) && !r.objective?.startsWith('review:') && !REVIEW_SEAT.test(r.objective ?? ''))
     if (nextCursor == null) break
     if (typeof nextCursor !== 'string' || !nextCursor.trim() || seen.has(nextCursor) || seen.size >= 99) {
       throw new Error('run-list ist unvollständig. Orca konnte keine weiteren Seiten laden.')
@@ -70,10 +98,52 @@ export async function target(settings: Settings, scope: Awaited<ReturnType<typeo
     seen.add(nextCursor)
     cursor = nextCursor
   } while (cursor)
-  if (found.length > 1) throw new Error('Mehrere Koordinator-Runs passen zu diesem Projekt: ' + found.map((r) => r.id).join(', ') + '. Bitte nur einen behalten.')
-  const [one] = found
-  if (!one?.coordinator_handle) return null
-  return { run: one.id, env, objective: one.objective, created: one.created_at, terminal: one.coordinator_handle, workspace: terminals.get(one.coordinator_handle)! }
+}
+
+async function runHolder(r: Run, env: string[], terminals: Map<string, Workspace>, localScope: ProjectScope | null): Promise<Holder | null> {
+  const info = { run: r.id, env, objective: r.objective, created: r.created_at }
+  if (r.coordinator_handle === null && localScope) {
+    const chat = await chatHolder(r.id, localScope, env)
+    return chat && { ...info, ...chat, terminal: null }
+  }
+  if (!r.coordinator_handle) return null
+  const workspace = terminals.get(r.coordinator_handle)
+  return workspace ? { ...info, workspace, terminal: r.coordinator_handle } : null
+}
+
+/** Orca's run-list is global; a holder must be verified in this project. */
+export async function target(settings: Settings, scope: ProjectScope) {
+  if (!scope.active) return null
+  const env = ['--environment', await environment(settings.environment, scope.active)]
+  const localScope = isLocal(scope.active) ? scope : null
+  const terminals = new Map((await Promise.all(scope.terminalMembers.map(async (w) => {
+    const page = await host.call('terminal.list', { workspaceId: w.id })
+    return complete(page, 'terminal.list').terminals.map((t) => [t.id, w] as const)
+  }))).flat())
+  if (!terminals.size && !localScope) return null
+  const found: Holder[] = []
+  let unconfirmedChat: { run: string; error: unknown } | undefined
+  for await (const r of candidateRuns(env, settings.run)) {
+    try {
+      const holder = await runHolder(r, env, terminals, localScope)
+      if (holder) found.push(holder)
+    } catch (error) {
+      unconfirmedChat ??= { run: r.id, error }
+    }
+  }
+  return verifiedHolder(found, unconfirmedChat)
+}
+
+function verifiedHolder(found: Holder[], unconfirmedChat?: { run: string; error: unknown }) {
+  if (found.length > 1) throw new Error('Mehrere Koordinator-Runs passen zu diesem Projekt: ' + found.map((r) => r.run).join(', ') + '. Bitte nur einen behalten.')
+  // A verified holder is enough to prevent starting; without one, uncertainty is not clearance.
+  const [holder] = found
+  if (!holder) {
+    if (unconfirmedChat) throw unconfirmedChat.error
+    return null
+  }
+  const warning = unconfirmedChat && 'Coordinator-Chat für ' + unconfirmedChat.run + ' konnte nicht bestätigt werden.'
+  return { ...holder, warning }
 }
 
 export async function runSettings(api: OrcaWorkerApi): Promise<Settings> {
@@ -115,7 +185,7 @@ export async function projectScope() {
   const active = await activeWorkspace(all)
   const members = active ? all.filter((w) => w.id === active.id ||
     (active.projectId && w.projectId === active.projectId && w.hostId === active.hostId)) : []
-  return { active, members: members.filter((w) => w.status?.terminalCount !== 0) }
+  return { active, members, terminalMembers: members.filter((w) => w.status?.terminalCount !== 0) }
 }
 
 type RawTask = { id: string; status: string; task_title?: string; spec?: string; created_at?: string; completed_at?: string | null }
@@ -199,26 +269,41 @@ const cardsOf = (read: Read) => {
 const mergedToday = (tasks: RawTask[]) => tasks.filter((t) => t.status === 'completed' && (stamp(t.completed_at) ?? 0) >= new Date().setHours(0, 0, 0, 0)).length
 
 const WORKER_PAGES = 5
-/** Every dispatch of the Run, newest first; a list still cut after the last page fails instead of passing as complete. */
+type WorkerPage<T> = {
+  workers: T[]
+  nextCursor?: unknown
+  truncated?: boolean
+  hasMore?: boolean
+  page?: { nextCursor?: unknown; hasMore?: boolean }
+}
+
+/** Newest first, with a bound on CLI calls even if the host keeps returning cursors. */
 // fallow-ignore-next-line complexity
-async function allWorkers(id: string, env: string[]): Promise<RawWorker[]> {
-  const workers: RawWorker[] = []
+export async function workerPages<T>(args: string[], read = orca) {
+  const workers: T[] = []
   let cursor: string | undefined
   const seen = new Set<string>()
   for (let page = 0; page < WORKER_PAGES; page++) {
-    const answer = await orca<{ workers: RawWorker[]; nextCursor?: string | null; truncated?: boolean; hasMore?: boolean }>(['orchestration', 'worker-list', '--run', id, '--include-remote', '--full', '--limit', '100', ...(cursor ? ['--cursor', cursor] : []), ...env])
+    const answer = await read<WorkerPage<T>>(['orchestration', 'worker-list', '--full', '--limit', '100', ...args, ...(cursor ? ['--cursor', cursor] : [])])
     if (!Array.isArray(answer?.workers)) throw new Error('Orca liefert keine Worker-Liste. Bitte Orca aktualisieren.')
     workers.push(...answer.workers)
-    const next = answer.nextCursor
-    if (next === undefined || next === null) {
-      if (answer.truncated || answer.hasMore) throw new Error('Orca hat die Liste gekürzt. Die Worker-Liste ist unvollständig.')
-      return workers
+    const next = answer.page?.nextCursor ?? answer.nextCursor
+    if (next == null) {
+      const partial = Boolean(answer.truncated || answer.hasMore || answer.page?.hasMore)
+      return { workers, partial, limited: false }
     }
     if (typeof next !== 'string' || !next.trim() || seen.has(next)) throw new Error('Die Worker-Liste ist unvollständig. Ungültiger Seitenzeiger.')
     seen.add(next)
     cursor = next
   }
-  throw new Error('Der Run hat mehr als ' + WORKER_PAGES * 100 + ' Dispatches. Die Worker-Liste ist unvollständig.')
+  return { workers, partial: true, limited: true }
+}
+
+async function allWorkers(id: string, env: string[]): Promise<RawWorker[]> {
+  const { workers, partial, limited } = await workerPages<RawWorker>(['--run', id, '--include-remote', ...env])
+  if (limited) throw new Error('Der Run hat mehr als ' + WORKER_PAGES * 100 + ' Dispatches. Die Worker-Liste ist unvollständig.')
+  if (partial) throw new Error('Orca hat die Liste gekürzt. Die Worker-Liste ist unvollständig.')
+  return workers
 }
 
 /** The coordinator Run of the active project with one card per live dispatch, on every host. launched: when the owner started a coordinator, per workspace. */
@@ -239,9 +324,14 @@ export async function readRun(api: OrcaWorkerApi, launched?: Map<string, number>
       orca<{ gates: RawGate[] }>(['orchestration', 'gate-list', '--run', id, ...env]).then((p) => complete(p, 'gate-list').gates),
       openPrs(isLocal(scope.active) ? scope.active.path : undefined)
     ])
-    const agent = await best(undefined, async () => (await api.host.call('agents.list', { workspaceId: found.workspace.id })).agents.find((a) => a.terminalId === found.terminal))
-    const holder = { run: id, host: isLocal(found.workspace) ? 'Lokal' : found.workspace.hostId ?? 'Remote', agent: cap(agent?.agent ?? 'claude'), since: stamp(found.created), terminal: found.terminal }
-    return { workspaceId, at, error: null, run: { holder, starting: false, cards: cardsOf({ workers, tasks, gates, prs, members: scope.members }), merged: mergedToday(tasks) }, ...(!prs ? { note: 'Pull-Request-Daten fehlen (gh): Phasen können fehlen.' } : prs.length >= PR_LIMIT ? { note: 'Es gibt mehr als ' + PR_LIMIT + ' offene Pull Requests: Phasen können fehlen.' } : {}) }
+    const agent = found.terminal
+      ? await best('claude', async () => (await api.host.call('agents.list', { workspaceId: found.workspace.id })).agents.find((a) => a.terminalId === found.terminal)?.agent ?? 'claude')
+      : found.agent ?? 'Chat'
+    const holder = { run: id, host: isLocal(found.workspace) ? 'Lokal' : found.workspace.hostId ?? 'Remote', agent: cap(agent), since: stamp(found.created), terminal: found.terminal }
+    const prNote = !prs ? 'Pull-Request-Daten fehlen (gh): Phasen können fehlen.'
+      : prs.length >= PR_LIMIT ? 'Es gibt mehr als ' + PR_LIMIT + ' offene Pull Requests: Phasen können fehlen.' : ''
+    const note = [found.warning, prNote].filter(Boolean).join(' ')
+    return { workspaceId, at, error: null, run: { holder, starting: false, cards: cardsOf({ workers, tasks, gates, prs, members: scope.terminalMembers }), merged: mergedToday(tasks) }, ...(note ? { note } : {}) }
   } catch (e) {
     return { workspaceId, at, run: null, error: e instanceof Error ? e.message : String(e) }
   }
